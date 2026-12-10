@@ -25,6 +25,48 @@ from common import BASE_DIR, get_logger
 
 LOG = get_logger("app")
 
+# 页面 <title>，也是 Edge 应用窗口的标题
+APP_TITLE = "会议实时转写"
+
+
+def find_app_window(title: str = APP_TITLE) -> int:
+    """找到已经打开的界面窗口（Edge app 窗口），没有就返回 0。"""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if buf.value == title:
+                found.append(int(hwnd))
+                return False
+        return True
+
+    try:
+        user32.EnumWindows(cb, 0)
+    except Exception:
+        return 0
+    return found[0] if found else 0
+
+
+def bring_to_front(hwnd: int) -> None:
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    try:
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
 
 def find_browser() -> str | None:
     cands = [
@@ -68,6 +110,13 @@ def screen_dip() -> tuple[int, int]:
 
 
 def open_window(url: str, width: int = 1560, height: int = 980) -> bool:
+    # 已经开着就直接把它提到前台，别再开第二个
+    existing = find_app_window()
+    if existing:
+        bring_to_front(existing)
+        LOG.info("界面窗口已经开着，已置于前台")
+        return True
+
     exe = find_browser()
     if not exe:
         LOG.warning("没找到 Edge/Chrome，改用默认浏览器打开")
@@ -101,11 +150,34 @@ def open_window(url: str, width: int = 1560, height: int = 980) -> bool:
     try:
         subprocess.Popen(args, close_fds=True)
         LOG.info("窗口尺寸 %dx%d（屏幕 %dx%d）", w, h, sw, sh)
-        return True
     except Exception as e:
         LOG.warning("打开窗口失败（%s），改用默认浏览器", e)
         webbrowser.open(url)
         return False
+
+    # 等窗口真的出来。Edge 有时会被上次残留的进程卡住，只起进程不弹窗口。
+    for _ in range(24):
+        time.sleep(0.5)
+        hwnd = find_app_window()
+        if hwnd:
+            return True
+    LOG.warning("Edge 启动了但界面窗口没有出现（可能是上次残留的 Edge 进程挡住了）")
+    show_hint(
+        "界面窗口没有弹出。\n\n"
+        "多半是上次运行残留的 Edge 进程占着窗口。\n"
+        "请先关掉所有 Edge 窗口，再重新双击 run_app.bat。"
+    )
+    return False
+
+
+def show_hint(text: str) -> None:
+    """没有控制台时，用系统弹窗提示。"""
+    import ctypes
+
+    try:
+        ctypes.windll.user32.MessageBoxW(None, text, APP_TITLE, 0x40)
+    except Exception:
+        pass
 
 
 def wait_ready(url: str, timeout: float = 20.0) -> bool:
