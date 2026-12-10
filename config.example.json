@@ -1,0 +1,67 @@
+{
+  "_说明": "改完保存即可生效。hotwords 里填你们的行业黑话/产品名/人名，识别和总结都会用到。asr.backend 可选 sensevoice(中文默认) / paraformer / whisper(英文多语种更强)。",
+
+  "audio": {
+    "sample_rate": 48000,
+    "block_seconds": 0.1,
+    "output_dir": "recordings",
+    "gap_threshold_seconds": 0.05,
+    "max_gap_fill_seconds": 30.0
+  },
+
+  "asr": {
+    "backend": "sensevoice",
+    "sensevoice_model": "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/model.onnx",
+    "sensevoice_model_realtime": "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/model.int8.onnx",
+    "sensevoice_tokens": "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tokens.txt",
+    "paraformer_model": "models/sherpa-onnx-paraformer-zh-2023-09-14/model.int8.onnx",
+    "paraformer_tokens": "models/sherpa-onnx-paraformer-zh-2023-09-14/tokens.txt",
+    "model": "large-v3-turbo",
+    "device": "cpu",
+    "compute_type": "int8",
+    "cpu_threads": 12,
+    "language": "auto",
+    "beam_size": 5,
+    "max_chunk_seconds": 8,
+    "download_root": "models/whisper",
+    "prompt_template": "以下是普通话的会议录音，会提到这些专有名词：{hotwords}。"
+  },
+
+  "diarization": {
+    "segmentation_model": "models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx",
+    "embedding_model": "models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+    "num_speakers": -1,
+    "threshold": 0.5,
+    "min_duration_on": 0.3,
+    "min_duration_off": 0.5,
+    "num_threads": 4,
+    "diarize_mic": false
+  },
+
+  "realtime": {
+    "enabled": true,
+    "max_segment_seconds": 12.0,
+    "min_silence_seconds": 0.6,
+    "vad_rms_threshold": 0.01,
+    "speaker_threshold": 0.55,
+    "beam_size": 1
+  },
+
+  "hotwords": [],
+
+  "speakers": {
+    "mic_label": "我",
+    "remote_prefix": "远端"
+  },
+
+  "llm": {
+    "base_url": "https://your-gateway.example.com/v1",
+    "api_key": "",
+    "model": "your-model",
+    "proxy": "",
+    "timeout_seconds": 180,
+    "temperature": 0.2,
+    "max_input_chars": 24000,
+    "correct_terms": true
+  }
+}

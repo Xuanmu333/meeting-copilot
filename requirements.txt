@@ -1,0 +1,11 @@
+# 录音 + 转写必需
+numpy
+scipy
+soundcard
+sherpa-onnx
+
+# 可选：麦克风走 PyAudio 后端时需要（默认用 soundcard，可不装）
+pyaudiowpatch
+
+# 可选：只有把 config.json 的 asr.backend 改成 whisper 时才需要
+faster-whisper
