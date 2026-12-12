@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 import tarfile
+import tempfile
 import urllib.request
 
-from common import BASE_DIR, load_config, resolve_path
+from common import BASE_DIR, QWEN_ASR_DIR, QWEN_ASR_FILES, load_config, realtime_backend, resolve_path
 
 RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
 SEG_URL = f"{RELEASE}/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
@@ -37,58 +39,66 @@ def _opener(proxy: str | None):
 
 def _download(url: str, dest: str, proxy: str | None) -> None:
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    tmp = dest + ".part"
     op = _opener(proxy)
     print(f"  下载 {url}\n    -> {dest}")
-    with op.open(url, timeout=180) as r, open(tmp, "wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
-        done = 0
-        while True:
-            chunk = r.read(1 << 20)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            if total:
-                pct = done * 100 // total
-                print(f"\r    {pct:3d}%  {done / 1e6:7.1f} MB", end="", flush=True)
-    print()
-    os.replace(tmp, dest)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(dest)) as tmp_dir:
+        tmp = os.path.join(tmp_dir, "download")
+        with op.open(url, timeout=180) as r, open(tmp, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            while chunk := r.read(1 << 20):
+                f.write(chunk)
+                done += len(chunk)
+                if total:
+                    pct = done * 100 // total
+                    print(f"\r    {pct:3d}%  {done / 1e6:7.1f} MB", end="", flush=True)
+            if not done or (total and done != total):
+                raise OSError("下载不完整，请重试")
+        os.replace(tmp, dest)
+        print()
 
 
-def _extract_tar(tar_path: str, root: str) -> None:
-    print("  解压中...")
-    with tarfile.open(tar_path, "r:bz2") as tf:
-        tf.extractall(root)
-
-
-def _flatten_model(root: str, seg_path: str) -> None:
-    """压缩包里常多一层同名目录，把 model.onnx 挪到配置期望的位置。"""
-    import shutil
-
-    if os.path.exists(seg_path):
+def _install_archive(url: str, archive: str, files: dict[str, str], proxy: str | None) -> None:
+    """从发布包复制缺失的成员到配置指定的位置。"""
+    missing = {dest: name for dest, name in files.items() if not os.path.isfile(dest)}
+    if not missing:
         return
-    target = os.path.dirname(seg_path)
-    for dirpath, _dirs, files in os.walk(root):
-        if "model.onnx" in files:
-            for f in files:
-                src = os.path.join(dirpath, f)
-                dst = os.path.join(target, f)
-                if not os.path.exists(dst):
-                    shutil.move(src, dst)
-            break
-    for dirpath, _dirs, _files in os.walk(root, topdown=False):
-        if dirpath == target:
-            continue
+    if any(os.path.isdir(dest) for dest in missing):
+        raise ValueError("请在配置中指定模型和词表的文件路径")
+    package = os.path.basename(url).removesuffix(".tar.bz2")
+
+    def extract():
+        with tarfile.open(archive, "r:bz2") as tf:
+            for member in tf:
+                if not member.isfile() or not member.size:
+                    continue
+                for dest, name in list(missing.items()):
+                    if member.name.removeprefix("./") != f"{package}/{name}":
+                        continue
+                    parent = os.path.dirname(dest)
+                    os.makedirs(parent, exist_ok=True)
+                    with tempfile.TemporaryDirectory(dir=parent) as tmp_dir:
+                        tmp = os.path.join(tmp_dir, "model")
+                        with tf.extractfile(member) as src, open(tmp, "wb") as out:
+                            shutil.copyfileobj(src, out, length=1 << 20)
+                        os.replace(tmp, dest)
+                    del missing[dest]
+                if not missing:
+                    return
+        raise tarfile.ReadError(f"压缩包缺少所需文件：{', '.join(missing.values())}")
+
+    if os.path.isfile(archive):
         try:
-            if not os.listdir(dirpath):
-                os.rmdir(dirpath)
-        except OSError:
-            pass
+            extract()
+            return
+        except (EOFError, tarfile.TarError):
+            print("  本地压缩包不完整，重新下载…")
+    _download(url, archive, proxy)
+    extract()
 
 
 def _report(ok: bool, label: str, path: str) -> bool:
-    exists = os.path.exists(path)
+    exists = os.path.isfile(path)
     print(f"[{'OK' if exists else '缺失'}] {label}: {path}")
     return ok and exists
 
@@ -98,14 +108,12 @@ def ensure_speakers(cfg: dict, proxy: str | None, check_only: bool) -> bool:
     seg = resolve_path(cfg["diarization"]["segmentation_model"])
     emb = resolve_path(cfg["diarization"]["embedding_model"])
 
-    if not os.path.exists(seg) and not check_only:
+    if not check_only:
         tar_path = os.path.join(os.path.dirname(seg), "seg.tar.bz2")
-        _download(SEG_URL, tar_path, proxy)
-        _extract_tar(tar_path, os.path.dirname(seg))
-        _flatten_model(os.path.dirname(seg), seg)
+        _install_archive(SEG_URL, tar_path, {seg: "model.onnx"}, proxy)
     ok = _report(ok, "说话人分割模型", seg)
 
-    if not os.path.exists(emb) and not check_only:
+    if not os.path.isfile(emb) and not check_only:
         _download(EMB_URL, emb, proxy)
     ok = _report(ok, "声纹模型", emb)
     return ok
@@ -115,26 +123,33 @@ def ensure_sensevoice(cfg: dict, proxy: str | None, check_only: bool) -> bool:
     asr = cfg["asr"]
     model = resolve_path(asr.get("sensevoice_model", ""))
     tokens = resolve_path(asr.get("sensevoice_tokens", ""))
-    if not os.path.exists(model) and not check_only:
-        root = os.path.dirname(model)
-        os.makedirs(root, exist_ok=True)
-        tar_path = os.path.join(root, "sensevoice.tar.bz2")
-        _download(SENSEVOICE_URL, tar_path, proxy)
-        _extract_tar(tar_path, os.path.dirname(root))
-    return _report(True, "SenseVoice 模型", model) and _report(True, "SenseVoice 词表", tokens)
+    files = {model: "model.int8.onnx" if model.endswith(".int8.onnx") else "model.onnx",
+             tokens: "tokens.txt"}
+    realtime = asr.get("sensevoice_model_realtime")
+    if realtime:
+        rt = resolve_path(realtime)
+        files.setdefault(rt, "model.onnx" if os.path.basename(rt) == "model.onnx" else "model.int8.onnx")
+    if not check_only:
+        archive = os.path.join(os.path.dirname(model), "sensevoice.tar.bz2")
+        # 设备测试使用发布包附带的中文样音；已有模型无需为样音单独下载整包。
+        if os.path.isfile(archive) or not all(os.path.isfile(path) for path in files):
+            files[os.path.join(os.path.dirname(model), "test_wavs", "zh.wav")] = "test_wavs/zh.wav"
+        _install_archive(SENSEVOICE_URL, archive, files, proxy)
+    ok = _report(True, "SenseVoice 精修模型", model)
+    if realtime and rt != model:
+        ok = _report(ok, "SenseVoice 实时模型", rt)
+    return _report(ok, "SenseVoice 词表", tokens)
 
 
 def ensure_paraformer(cfg: dict, proxy: str | None, check_only: bool) -> bool:
     asr = cfg["asr"]
     model = resolve_path(asr.get("paraformer_model", ""))
     tokens = resolve_path(asr.get("paraformer_tokens", ""))
-    if not os.path.exists(model) and not check_only:
-        root = os.path.dirname(model)
-        os.makedirs(root, exist_ok=True)
-        tar_path = os.path.join(root, "paraformer.tar.bz2")
-        _download(PARAFORMER_URL, tar_path, proxy)
-        _extract_tar(tar_path, os.path.dirname(root))
-    return _report(True, "Paraformer 模型", model) and _report(True, "Paraformer 词表", tokens)
+    if not check_only:
+        archive = os.path.join(os.path.dirname(model), "paraformer.tar.bz2")
+        member = "model.onnx" if os.path.basename(model) == "model.onnx" else "model.int8.onnx"
+        _install_archive(PARAFORMER_URL, archive, {model: member, tokens: "tokens.txt"}, proxy)
+    return _report(_report(True, "Paraformer 模型", model), "Paraformer 词表", tokens)
 
 
 def ensure_whisper(cfg: dict, check_only: bool) -> bool:
@@ -173,15 +188,26 @@ def main() -> int:
     backend = (cfg.get("asr", {}).get("backend") or "sensevoice").lower()
 
     print(f"BASE_DIR = {BASE_DIR}")
-    print(f"识别引擎 = {backend}")
-    print(f"代理     = {proxy or '（未使用）'}")
+    print(f"会后本地引擎 = {backend}")
+    print(f"实时转写引擎 = {realtime_backend(cfg)}")
+    print(f"代理     = {'已配置' if proxy else '未配置'}")
 
     ok = ensure_speakers(cfg, proxy, args.check)
-    if backend in ("sensevoice", "sv", "sense_voice") or args.all:
+    engines = {backend}
+    if cfg.get("realtime", {}).get("enabled", True):
+        engines.add(realtime_backend(cfg))
+    if "qwen3-asr-0.6b" in engines or args.all:
+        revision = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+        for name in QWEN_ASR_FILES:
+            path = os.path.join(resolve_path(QWEN_ASR_DIR), name)
+            if not args.check and not os.path.isfile(path):
+                _download(f"https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/{revision}/{name}", path, proxy)
+            ok = _report(ok, "千问 " + name, path)
+    if engines.intersection(("sensevoice", "sv", "sense_voice")) or args.all:
         ok = ensure_sensevoice(cfg, proxy, args.check) and ok
-    if backend in ("paraformer", "pf") or args.all:
+    if engines.intersection(("paraformer", "pf")) or args.all:
         ok = ensure_paraformer(cfg, proxy, args.check) and ok
-    if backend in ("whisper", "fw", "faster-whisper") or args.all:
+    if engines.intersection(("whisper", "fw", "faster-whisper")) or args.all:
         ok = ensure_whisper(cfg, args.check) and ok
 
     if ok:

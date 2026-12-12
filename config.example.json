@@ -10,6 +10,7 @@
   },
 
   "asr": {
+    "cloud_refine": false,
     "backend": "sensevoice",
     "sensevoice_model": "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/model.onnx",
     "sensevoice_model_realtime": "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/model.int8.onnx",
@@ -39,6 +40,7 @@
   },
 
   "realtime": {
+    "backend": "qwen3-asr-0.6b",
     "enabled": true,
     "max_segment_seconds": 12.0,
     "min_silence_seconds": 0.6,
@@ -55,9 +57,9 @@
   },
 
   "llm": {
-    "base_url": "https://your-gateway.example.com/v1",
+    "base_url": "",
     "api_key": "",
-    "model": "your-model",
+    "model": "",
     "proxy": "",
     "timeout_seconds": 180,
     "temperature": 0.2,

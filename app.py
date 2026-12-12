@@ -30,7 +30,9 @@ APP_TITLE = "会议实时转写"
 
 
 def find_app_window(title: str = APP_TITLE) -> int:
-    """找到已经打开的界面窗口（Edge app 窗口），没有就返回 0。"""
+    """找到已经打开的界面窗口（Windows Edge app 窗口），没有或非 Windows 返回 0。"""
+    if sys.platform != "win32":
+        return 0
     import ctypes
     from ctypes import wintypes
 
@@ -58,6 +60,8 @@ def find_app_window(title: str = APP_TITLE) -> int:
 
 
 def bring_to_front(hwnd: int) -> None:
+    if sys.platform != "win32" or not hwnd:
+        return
     import ctypes
 
     user32 = ctypes.windll.user32
@@ -69,17 +73,33 @@ def bring_to_front(hwnd: int) -> None:
 
 
 def find_browser() -> str | None:
-    cands = [
-        os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
-        os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
-        os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
-        os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
-        os.path.expandvars(r"%LocalAppData%\Microsoft\Edge\Application\msedge.exe"),
-    ]
+    if sys.platform == "win32":
+        cands = [
+            os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+            os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%LocalAppData%\Microsoft\Edge\Application\msedge.exe"),
+        ]
+        names = ("msedge", "chrome", "chromium")
+    elif sys.platform == "darwin":
+        cands = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            os.path.expanduser("~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            os.path.expanduser("~/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        ]
+        names = ("google-chrome", "chromium", "msedge")
+    else:
+        cands = []
+        names = ("google-chrome", "microsoft-edge", "chromium", "chromium-browser")
+
     for p in cands:
         if p and os.path.isfile(p):
             return p
-    for name in ("msedge", "chrome", "chromium"):
+    for name in names:
         p = shutil.which(name)
         if p:
             return p
@@ -87,30 +107,46 @@ def find_browser() -> str | None:
 
 
 def screen_dip() -> tuple[int, int]:
-    """主屏在 125%/150% 缩放下的逻辑像素（Edge 的 --window-size 用的是逻辑像素）。"""
-    import ctypes
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        pass
-    try:
-        w = int(ctypes.windll.user32.GetSystemMetrics(0))
-        h = int(ctypes.windll.user32.GetSystemMetrics(1))
-    except Exception:
-        return 1440, 900
-    try:
-        dpi = int(ctypes.windll.user32.GetDpiForSystem())
-        scale = dpi / 96.0 if dpi else 1.0
-    except Exception:
+    """主屏在缩放下的逻辑像素（浏览器 --window-size 使用逻辑像素）。"""
+    if sys.platform == "win32":
+        import ctypes
         try:
-            scale = ctypes.windll.shcore.GetScaleFactorForDevice(0) / 100.0 or 1.0
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
         except Exception:
-            scale = 1.0
-    return int(w / scale), int(h / scale)
+            pass
+        try:
+            w = int(ctypes.windll.user32.GetSystemMetrics(0))
+            h = int(ctypes.windll.user32.GetSystemMetrics(1))
+        except Exception:
+            return 1440, 900
+        try:
+            dpi = int(ctypes.windll.user32.GetDpiForSystem())
+            scale = dpi / 96.0 if dpi else 1.0
+        except Exception:
+            try:
+                scale = ctypes.windll.shcore.GetScaleFactorForDevice(0) / 100.0 or 1.0
+            except Exception:
+                scale = 1.0
+        return int(w / scale), int(h / scale)
+
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["osascript", "-e", 'tell application "Finder" to get bounds of window of desktop'],
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                text=True,
+            ).strip()
+            parts = [int(x.strip()) for x in out.split(",")]
+            if len(parts) == 4 and parts[2] > 600 and parts[3] > 400:
+                return parts[2], parts[3]
+        except Exception:
+            pass
+    return 1440, 900
 
 
 def open_window(url: str, width: int = 1560, height: int = 980) -> bool:
-    # 已经开着就直接把它提到前台，别再开第二个
+    # Windows 下已经开着就直接把它提到前台，别再开第二个
     existing = find_app_window()
     if existing:
         bring_to_front(existing)
@@ -119,7 +155,7 @@ def open_window(url: str, width: int = 1560, height: int = 980) -> bool:
 
     exe = find_browser()
     if not exe:
-        LOG.warning("没找到 Edge/Chrome，改用默认浏览器打开")
+        LOG.warning("没找到 Chrome/Edge，改用默认浏览器打开")
         webbrowser.open(url)
         return False
     sw, sh = screen_dip()
@@ -142,11 +178,14 @@ def open_window(url: str, width: int = 1560, height: int = 980) -> bool:
         "--disable-session-crashed-bubble",
         "--disable-infobars",
         "--disable-search-engine-choice-screen",
-        # 关掉 Edge 的首启引导/同步询问/侧边栏，不然会挡住界面
-        "--disable-features=Translate,MediaRouter,msEdgeFirstRunExperience,msEdgeSync,"
-        "msEdgeSidebarV2,msEdgeShoppingAssistant,EdgeSync",
         "--autoplay-policy=no-user-gesture-required",
     ]
+    if "edge" in os.path.basename(exe).lower():
+        # 关掉 Edge 的首启引导/同步询问/侧边栏，不然会挡住界面
+        args.append(
+            "--disable-features=Translate,MediaRouter,msEdgeFirstRunExperience,msEdgeSync,"
+            "msEdgeSidebarV2,msEdgeShoppingAssistant,EdgeSync"
+        )
     try:
         subprocess.Popen(args, close_fds=True)
         LOG.info("窗口尺寸 %dx%d（屏幕 %dx%d）", w, h, sw, sh)
@@ -155,7 +194,10 @@ def open_window(url: str, width: int = 1560, height: int = 980) -> bool:
         webbrowser.open(url)
         return False
 
-    # 等窗口真的出来。Edge 有时会被上次残留的进程卡住，只起进程不弹窗口。
+    if sys.platform != "win32":
+        return True
+
+    # Windows 下等窗口真的出来。Edge 有时会被上次残留的进程卡住，只起进程不弹窗口。
     for _ in range(24):
         time.sleep(0.5)
         hwnd = find_app_window()
@@ -172,12 +214,23 @@ def open_window(url: str, width: int = 1560, height: int = 980) -> bool:
 
 def show_hint(text: str) -> None:
     """没有控制台时，用系统弹窗提示。"""
-    import ctypes
+    if sys.platform == "win32":
+        import ctypes
 
-    try:
-        ctypes.windll.user32.MessageBoxW(None, text, APP_TITLE, 0x40)
-    except Exception:
-        pass
+        try:
+            ctypes.windll.user32.MessageBoxW(None, text, APP_TITLE, 0x40)
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            safe = text.replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.Popen(
+                ["osascript", "-e", f'display dialog "{safe}" with title "{APP_TITLE}" buttons {{"好"}}'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
 
 
 def wait_ready(url: str, timeout: float = 20.0) -> bool:

@@ -22,14 +22,22 @@ import queue
 import sys
 import threading
 import time
+import warnings
 import wave
+from contextlib import ExitStack, contextmanager
 
 import numpy as np
 
 from common import (BASE_DIR, ensure_com, fmt_ts, get_logger, load_config,
-                    markdown_to_plain, resolve_path)
+                    markdown_to_plain, open_path_in_os, resolve_path)
 
 LOG = get_logger("record")
+
+# macOS 常见虚拟回环设备名称特征（CoreAudio 不标 isloopback，但可作为系统声音采集源）
+VIRTUAL_LOOPBACK_HINTS = (
+    "blackhole", "soundflower", "loopback", "vb-cable", "background music",
+    "existential audio", "virtual", "stereo mix", "立体声混音",
+)
 
 
 # ------------------------------------------------------------------ 设备
@@ -44,14 +52,22 @@ def list_devices():
         LOG.error("soundcard 导入失败：%s", e)
         return loopbacks, mics
     try:
-        for m in sc.all_microphones(include_loopback=True):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            raw_mics = sc.all_microphones(include_loopback=(sys.platform != "darwin"))
+        for m in raw_mics:
+            is_lb = bool(getattr(m, "isloopback", False))
+            if not is_lb and sys.platform == "darwin":
+                low = (m.name or "").lower()
+                if any(h in low for h in VIRTUAL_LOOPBACK_HINTS):
+                    is_lb = True
             item = {
                 "name": m.name,
                 "id": str(m.id),
                 "obj": m,
-                "isloopback": bool(getattr(m, "isloopback", False)),
+                "isloopback": is_lb,
             }
-            (loopbacks if item["isloopback"] else mics).append(item)
+            (loopbacks if is_lb else mics).append(item)
     except Exception as e:
         LOG.error("枚举音频设备失败：%s", e)
     return loopbacks, mics
@@ -88,25 +104,30 @@ def _dev_obj(dev):
     return dev["obj"] if isinstance(dev, dict) else dev
 
 
+@contextmanager
 def open_recorder(device, sr):
-    """尝试打开录音流，返回 (recorder 上下文, 实际采样率, 实际声道数)。"""
+    """打开设备支持的输入格式，返回录音流、实际采样率和声道数。"""
     ensure_com()
     dev_ch = int(getattr(device, "channels", 0) or 0)
     dev_sr = int(getattr(device, "samplerate", 0) or 0)
-    candidates = []
-    for ch in (1, 2, dev_ch):
-        if ch and ch not in [c[1] for c in candidates]:
-            candidates.append((sr, ch))
-    if dev_sr and dev_sr != sr:
-        candidates.append((dev_sr, 2))
+    rates = dict.fromkeys((sr, dev_sr or sr))
+    # WASAPI 的单声道请求可能返回失真的数据，先采多声道再混为单声道。
+    if sys.platform == "win32":
+        channels = dict.fromkeys((max(2, dev_ch), 2, 1))
+    else:
+        channels = dict.fromkeys((1, 2, dev_ch or 1))
     last = None
-    for rate, ch in candidates:
-        try:
-            rec = device.recorder(samplerate=rate, channels=ch)
-            return rec, rate, ch
-        except Exception as e:
-            last = e
-    raise RuntimeError(f"无法打开设备 {device.name}：{last}")
+    with ExitStack() as stack:
+        for rate in rates:
+            for ch in channels:
+                try:
+                    rec = stack.enter_context(device.recorder(samplerate=rate, channels=ch))
+                except Exception as e:
+                    last = e
+                    continue
+                yield rec, rate, ch
+                return
+    raise RuntimeError(f"无法打开设备 {device.name}：{last}") from last
 
 
 # ------------------------------------------------------------------ 单轨
@@ -122,13 +143,16 @@ class Track:
         self.block_seconds = float(block_seconds)
         self.block = max(256, int(self.sr * block_seconds))
         self.path = path
-        self.gap_threshold_frames = int(gap_threshold * self.sr)
-        self.max_gap_frames = int(max_gap_fill * self.sr)
+        self.gap_threshold = float(gap_threshold)
+        self.max_gap_fill = float(max_gap_fill)
+        self.gap_threshold_frames = int(self.gap_threshold * self.sr)
+        self.max_gap_frames = int(self.max_gap_fill * self.sr)
         self.rt_sink = rt_sink
 
         self.q: "queue.Queue" = queue.Queue(maxsize=800)
         self.stop_evt = threading.Event()
         self.pause_evt = threading.Event()
+        self.mute_evt = threading.Event()
 
         self.level = 0.0          # 当前块 RMS（0~1）
         self.frames_written = 0
@@ -148,8 +172,7 @@ class Track:
     # ---- 生命周期
     def prepare(self):
         """先探测设备真实采样率/声道，避免采集线程里再改参数。"""
-        rec, rate, ch = open_recorder(self.device, self.sr)
-        with rec:
+        with open_recorder(self.device, self.sr) as (_, rate, ch):
             pass
         if rate != self.sr:
             LOG.warning("[%s] 设备不支持 %d Hz，改用 %d Hz", self.name, self.sr, rate)
@@ -247,6 +270,10 @@ class Track:
                     pcm = np.zeros(n, dtype=np.int16)
                     self.level = 0.0
                     self._mark_pause(t_start)
+                elif self.mute_evt.is_set():
+                    self._close_pause_span()
+                    pcm = np.zeros(n, dtype=np.int16)
+                    self.level = 0.0
                 else:
                     self._close_pause_span()
                     pcm = np.clip(frames * 32767.0, -32768, 32767).astype(np.int16)
@@ -354,6 +381,15 @@ class Recorder:
         for t in self.tracks.values():
             t.pause_evt.set() if paused else t.pause_evt.clear()
 
+    def set_mute(self, track_name: str, muted: bool):
+        t = self.tracks.get(track_name)
+        if t is not None:
+            t.mute_evt.set() if muted else t.mute_evt.clear()
+
+    def is_muted(self, track_name: str) -> bool:
+        t = self.tracks.get(track_name)
+        return bool(t and t.mute_evt.is_set())
+
     def paused(self) -> bool:
         return any(t.pause_evt.is_set() for t in self.tracks.values())
 
@@ -370,7 +406,17 @@ class Recorder:
         return [f"{n}: {t.error}" for n, t in self.tracks.items() if t.error]
 
     def _dump_session(self, final: bool):
-        data = {
+        path = os.path.join(self.session_dir, "session.json")
+        data = {}
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                pass
+        data.update({
             "session_dir": self.session_dir,
             "started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.started_wall or time.time())),
             "ended_at": time.strftime("%Y-%m-%d %H:%M:%S",
@@ -378,11 +424,11 @@ class Recorder:
             "final": final,
             "realtime_transcript": os.path.basename(self.rt_file),
             "tracks": {n: t.info() for n, t in self.tracks.items()},
-        }
+        })
         tmp = os.path.join(self.session_dir, "session.json.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, os.path.join(self.session_dir, "session.json"))
+        os.replace(tmp, path)
 
 
 # ------------------------------------------------------------------ 图形界面
@@ -401,20 +447,10 @@ class LevelProbe(threading.Thread):
         self._lock = threading.Lock()
 
     def run(self):
-        ensure_com()
-        rec = None
         try:
-            for ch in (1, 2):
-                try:
-                    rec = self.device.recorder(samplerate=self.sr, channels=ch)
-                    break
-                except Exception:
-                    rec = None
-            if rec is None:
-                raise RuntimeError("设备无法打开")
-            with rec:
+            with open_recorder(self.device, self.sr) as (rec, rate, _):
                 while not self.stop_evt.is_set():
-                    data = rec.record(numframes=self.sr // 10)
+                    data = rec.record(numframes=rate // 10)
                     x = np.asarray(data, dtype=np.float32)
                     if x.ndim > 1:
                         x = x.mean(axis=1)
@@ -634,7 +670,7 @@ def show_results_window(root, cfg, session_dir):
 
     def open_folder():
         try:
-            os.startfile(session_dir)
+            open_path_in_os(session_dir)
         except Exception as e:
             LOG.warning("打开文件夹失败：%s", e)
 
@@ -908,10 +944,11 @@ def main() -> int:
         LOG.error("没有找到任何音频设备。")
         return 2
 
-    sys_dev = None if args.no_sys else (find_device(loopbacks, args.sys_device)
-                                        or pick_default(loopbacks, "speaker"))
-    mic_dev = None if args.no_mic else (find_device(mics, args.mic_device)
-                                        or pick_default(mics, "microphone"))
+    sys_dev = mic_dev = None
+    if not args.no_sys:
+        sys_dev = find_device(loopbacks, args.sys_device) if args.sys_device else pick_default(loopbacks, "speaker")
+    if not args.no_mic:
+        mic_dev = find_device(mics, args.mic_device) if args.mic_device else pick_default(mics, "microphone")
     if args.sys_device and sys_dev is None:
         LOG.error("找不到指定的系统声音设备：%s", args.sys_device)
         return 2
@@ -956,7 +993,7 @@ def main() -> int:
             LOG.info("%s: %.2fs  丢块=%d  补静音=%d  %s",
                      n, i["seconds"], i["dropped_blocks"], len(i["gaps"]), i["error"] or "")
         LOG.info("输出目录：%s", session_dir)
-        return 0
+        return 1 if rec.errors() else 0
 
     return gui_run(cfg, loopbacks, mics, sys_dev, mic_dev, rt_enabled)
 

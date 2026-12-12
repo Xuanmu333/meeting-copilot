@@ -21,7 +21,7 @@ import os
 
 import numpy as np
 
-from common import get_logger, resolve_path
+from common import QWEN_ASR_DIR, get_logger, realtime_backend, resolve_path
 
 LOG = get_logger("asr")
 
@@ -96,6 +96,42 @@ class BaseEngine:
         raise NotImplementedError
 
 
+# ------------------------------------------------------------------ Qwen 实时转写
+
+class QwenRealtimeEngine(BaseEngine):
+    name = "Qwen3-ASR-0.6B"
+
+    def __init__(self, cfg: dict):
+        import torch
+        from qwen_asr import Qwen3ASRModel
+
+        folder = resolve_path(QWEN_ASR_DIR)
+        if not os.path.isfile(os.path.join(folder, "model.safetensors")):
+            raise FileNotFoundError("千问实时模型缺失，请运行 python setup_models.py")
+        device = "cpu"
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif torch.backends.mps.is_available():
+            device = "mps"
+        if device == "cpu":
+            torch.set_num_threads(max(1, int(cfg.get("asr", {}).get("cpu_threads", 8))))
+        self.model = Qwen3ASRModel.from_pretrained(
+            folder, device_map=device, dtype=torch.float32 if device == "cpu" else torch.float16,
+            local_files_only=True, max_inference_batch_size=1, max_new_tokens=256,
+        )
+        lang = cfg.get("asr", {}).get("language", "auto")
+        self.language = {"auto": None, "zh": "Chinese", "en": "English"}.get(lang, lang)
+        self.context = "、".join(cfg.get("hotwords") or [])
+
+    def transcribe(self, audio16: np.ndarray, chunk: bool = True) -> list[dict]:
+        audio = np.ascontiguousarray(audio16, dtype=np.float32)
+        if not audio.size:
+            return []
+        result = self.model.transcribe(audio=(audio, SR), language=self.language, context=self.context)
+        text = result[0].text.strip() if result else ""
+        return [{"start": 0.0, "end": len(audio) / SR, "text": text, "words": []}] if text else []
+
+
 # ------------------------------------------------------------------ SenseVoice
 
 class SenseVoiceEngine(BaseEngine):
@@ -108,9 +144,9 @@ class SenseVoiceEngine(BaseEngine):
         key = "sensevoice_model_realtime" if realtime and asr.get("sensevoice_model_realtime") else "sensevoice_model"
         model = resolve_path(asr.get(key, ""))
         tokens = resolve_path(asr.get("sensevoice_tokens", ""))
-        if not (os.path.exists(model) and os.path.exists(tokens)):
-            raise FileNotFoundError(
-                f"SenseVoice 模型缺失：{model}\n先运行：python setup_models.py")
+        for label, path in (("模型", model), ("词表", tokens)):
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"SenseVoice {label}缺失：{path}\n先运行：python setup_models.py")
         lang = asr.get("language", "auto")
         self.recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
             model=model,
@@ -266,7 +302,9 @@ class WhisperEngine(BaseEngine):
 
 def create_engine(cfg: dict, backend: str | None = None,
                   model_override: str | None = None, realtime: bool = False) -> BaseEngine:
-    backend = (backend or cfg.get("asr", {}).get("backend", "sensevoice")).lower()
+    backend = (backend or (realtime_backend(cfg) if realtime else cfg.get("asr", {}).get("backend", "sensevoice"))).lower()
+    if realtime and backend == "qwen3-asr-0.6b":
+        return QwenRealtimeEngine(cfg)
     if backend in ("sensevoice", "sense_voice", "sv"):
         return SenseVoiceEngine(cfg, realtime=realtime)
     if backend in ("paraformer", "pf"):

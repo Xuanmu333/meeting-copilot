@@ -135,7 +135,7 @@ class RealtimeTranscriber:
         try:
             self._load()
             self.ready = True
-            self.ui_q.put({"type": "status", "text": "实时转写已就绪，识别中…"})
+            self.ui_q.put({"type": "status", "text": f"{self.engine.name} 已就绪，实时识别中…"})
             while True:
                 try:
                     item = self.q.get(timeout=0.5)

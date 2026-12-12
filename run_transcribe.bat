@@ -1,10 +1,13 @@
 @echo off
+setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
 echo === Meeting Transcriber ===
 
 set "PY_EXE=python"
 if exist "%~dp0python\python.exe" set "PY_EXE=%~dp0python\python.exe"
+
+if exist "%~dp0.venv\Scripts\python.exe" set "PY_EXE=%~dp0.venv\Scripts\python.exe"
 
 if "%~1"=="" (
     echo Usage: drag a session folder onto this file, or run:

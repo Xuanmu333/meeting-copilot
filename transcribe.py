@@ -395,6 +395,14 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         raise RuntimeError("没有识别到任何语音内容")
 
     all_utts.sort(key=lambda u: u["start"])
+    warning = ""
+    if cfg.get("asr", {}).get("cloud_refine", False):
+        from cloud_transcribe import api_key, refine_turns
+        try:
+            all_utts = refine_turns(all_utts, loaded, api_key(cfg), say)
+        except RuntimeError as e:
+            warning = f"GPT 精修未完成，已使用本地文字稿。{e}"
+            say(warning)
     meta["duration"] = max(u["end"] for u in all_utts)
 
     client = LLMClient(cfg)
@@ -437,6 +445,7 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         "utterances": all_utts,
         "hotwords": hotwords,
         "transcript_path": transcript_path,
+        "refine_warning": warning,
         "summary_path": summary_path if summary_text else "",
         "summary": summary_text,
         "summary_error": summary_error,

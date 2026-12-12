@@ -8,6 +8,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -16,6 +19,8 @@ import wave
 from math import gcd
 
 import numpy as np
+
+from llm_providers import apply_environment
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -29,27 +34,130 @@ except Exception:
 
 # ---------------------------------------------------------------- 配置
 
+def ensure_config_file(path: str | None = None) -> str:
+    """确保配置文件存在：默认 config.json 缺失时自动从 config.example.json 复制一份。"""
+    cfg_path = path or os.environ.get("VOICE_RECORD_CONFIG") or os.path.join(BASE_DIR, "config.json")
+    if not os.path.exists(cfg_path):
+        example = os.path.join(BASE_DIR, "config.example.json")
+        if os.path.exists(example):
+            os.makedirs(os.path.dirname(os.path.abspath(cfg_path)), exist_ok=True)
+            shutil.copyfile(example, cfg_path)
+    return cfg_path
+
+
 def load_config(path: str | None = None) -> dict:
-    path = path or os.environ.get("VOICE_RECORD_CONFIG") or os.path.join(BASE_DIR, "config.json")
-    with open(path, "r", encoding="utf-8") as f:
+    cfg_path = ensure_config_file(path)
+    with open(cfg_path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
     llm = cfg.setdefault("llm", {})
-    # 环境变量优先级高于配置文件，方便临时切换网关/模型
-    if os.environ.get("LLM_API_KEY"):
-        llm["api_key"] = os.environ["LLM_API_KEY"]
-    if os.environ.get("LLM_BASE_URL"):
-        llm["base_url"] = os.environ["LLM_BASE_URL"]
-    if os.environ.get("LLM_MODEL"):
-        llm["model"] = os.environ["LLM_MODEL"]
-    if os.environ.get("LLM_PROXY"):
-        llm["proxy"] = os.environ["LLM_PROXY"]
+    apply_environment(llm)
     return cfg
+
+
+def terms(text):
+    words = re.findall(r"[a-z0-9]+|[\u3400-\u9fff]+", text.lower())
+    return {part for word in words for part in
+            ([word] if word.isascii() or len(word) == 1 else
+             [word[i:i+2] for i in range(len(word)-1)])}
 
 
 def resolve_path(p: str) -> str:
     """相对路径一律相对项目根目录，保证文件夹整体可移动。"""
     return p if os.path.isabs(p) else os.path.join(BASE_DIR, p)
+
+
+def safe_join(root: str, *parts: str) -> str:
+    """安全拼接路径，防止 ../ 越界访问目录外的文件。"""
+    root_abs = os.path.abspath(root)
+    full = os.path.abspath(os.path.join(root_abs, *parts))
+    if os.path.commonpath([root_abs, full]) != root_abs:
+        raise ValueError("非法路径")
+    return full
+
+
+def open_path_in_os(path: str) -> None:
+    """跨平台打开本地文件或文件夹。"""
+    if sys.platform == "win32":
+        os.startfile(path)  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", path])
+    else:
+        subprocess.Popen(["xdg-open", path])
+
+
+QWEN_ASR_DIR = "models/Qwen3-ASR-0.6B"
+QWEN_ASR_FILES = ("model.safetensors", "config.json", "preprocessor_config.json",
+                  "tokenizer_config.json", "vocab.json", "merges.txt",
+                  "generation_config.json", "chat_template.json")
+
+
+def realtime_backend(cfg: dict) -> str:
+    return (cfg.get("realtime", {}).get("backend") or cfg.get("asr", {}).get("backend") or "sensevoice").lower()
+
+
+def check_models_status(cfg: dict) -> dict:
+    """检查当前配置所需的本地 ONNX / Whisper 模型是否已就绪。"""
+    asr = cfg.get("asr", {}) or {}
+    dia = cfg.get("diarization", {}) or {}
+    backend = (asr.get("backend") or "sensevoice").lower()
+
+    items: list[dict] = []
+
+    def add(key: str, label: str, rel_path: str, required: bool = True):
+        full = resolve_path(rel_path) if rel_path else ""
+        exists = bool(full and os.path.isfile(full))
+        items.append({
+            "key": key,
+            "label": label,
+            "path": rel_path,
+            "exists": exists,
+            "required": required,
+        })
+
+    add("diar_seg", "说话人分割模型 (pyannote)", dia.get("segmentation_model", ""), required=True)
+    add("diar_emb", "声纹识别模型 (ERES2Net)", dia.get("embedding_model", ""), required=True)
+
+    live = realtime_backend(cfg) if cfg.get("realtime", {}).get("enabled", True) else None
+    engines = {backend, live}
+    if "qwen3-asr-0.6b" in engines:
+        items.append({"key": "asr_qwen", "label": "千问 Qwen3-ASR-0.6B", "path": QWEN_ASR_DIR,
+                      "exists": all(os.path.isfile(os.path.join(resolve_path(QWEN_ASR_DIR), f))
+                                    for f in QWEN_ASR_FILES), "required": True})
+    if engines.intersection(("sensevoice", "sense_voice", "sv")):
+        if backend in ("sensevoice", "sense_voice", "sv"):
+            add("asr_model", "SenseVoice 精修模型", asr.get("sensevoice_model", ""))
+        if live in ("sensevoice", "sense_voice", "sv"):
+            add("asr_rt", "SenseVoice 实时模型", asr.get("sensevoice_model_realtime") or asr.get("sensevoice_model", ""))
+        add("asr_tokens", "SenseVoice 词表", asr.get("sensevoice_tokens", ""), required=True)
+    if engines.intersection(("paraformer", "pf")):
+        add("asr_model", "Paraformer 识别模型", asr.get("paraformer_model", ""), required=True)
+        add("asr_tokens", "Paraformer 词表", asr.get("paraformer_tokens", ""), required=True)
+    if engines.intersection(("whisper", "fw", "faster-whisper")):
+        root = resolve_path(asr.get("download_root", "models/whisper"))
+        name = asr.get("model", "large-v3-turbo")
+        found = False
+        if os.path.isdir(root):
+            for dirpath, _dirs, files in os.walk(root):
+                if "model.bin" in files and name.split("-")[0] in dirpath.lower():
+                    found = True
+                    break
+        items.append({
+            "key": "asr_model",
+            "label": f"Whisper 模型 ({name})",
+            "path": asr.get("download_root", "models/whisper"),
+            "exists": found,
+            "required": True,
+        })
+
+    ready = all(it["exists"] for it in items if it["required"])
+    missing = [it["label"] for it in items if it["required"] and not it["exists"]]
+    return {
+        "backend": backend,
+        "ready": ready,
+        "missing": missing,
+        "items": items,
+    }
 
 
 def ensure_com() -> None:
@@ -201,6 +309,16 @@ def hotword_list(cfg: dict, extra: list[str] | None = None) -> list[str]:
 
 # ---------------------------------------------------------------- LLM
 
+def local_ollama(base):
+    return (base or "").rstrip("/") in ("http://127.0.0.1:11434/v1", "http://localhost:11434/v1",
+                                        "http://[::1]:11434/v1")
+
+
+def llm_ready(llm):
+    return bool(llm.get("model") and llm.get("base_url") and
+                (llm.get("api_key") or local_ollama(llm["base_url"])))
+
+
 class LLMClient:
     """OpenAI 兼容的 chat/completions 客户端（走公司代理）。"""
 
@@ -209,22 +327,32 @@ class LLMClient:
         self.base_url = (c.get("base_url") or "").rstrip("/")
         self.api_key = c.get("api_key") or ""
         self.model = c.get("model") or ""
+        self.anthropic = c.get("provider") == "anthropic"
         self.proxy = c.get("proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
         self.timeout = float(c.get("timeout_seconds", 180))
         self.temperature = float(c.get("temperature", 0.2))
         self.max_input_chars = int(c.get("max_input_chars", 24000))
-        self.enabled = bool(self.base_url and self.api_key and self.model)
-        if self.proxy:
+        self.enabled = llm_ready(c)
+        if local_ollama(self.base_url):
+            self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        elif self.proxy:
             self.opener = urllib.request.build_opener(
                 urllib.request.ProxyHandler({"http": self.proxy, "https": self.proxy})
             )
         else:
             self.opener = urllib.request.build_opener()
 
+    def auth_headers(self):
+        if self.anthropic:
+            return {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
+        if self.api_key and not local_ollama(self.base_url):
+            return {"Authorization": f"Bearer {self.api_key}"}
+        return {}
+
     def chat(self, messages: list[dict], max_tokens: int = 2000,
              temperature: float | None = None, retries: int = 3) -> str:
         if not self.enabled:
-            raise RuntimeError("LLM 未配置（config.json 的 llm.base_url / api_key / model）")
+            raise RuntimeError("请在 AI 模型设置中填写模型名称和对应服务商的 API Key")
         payload = {
             "model": self.model,
             "messages": messages,
@@ -232,21 +360,32 @@ class LLMClient:
             "temperature": self.temperature if temperature is None else temperature,
             "stream": False,
         }
+        if self.anthropic:
+            payload.pop("temperature")
+            payload["messages"] = [m for m in messages if m["role"] != "system"]
+            system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+            if system:
+                payload["system"] = system
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        url = self.base_url + "/chat/completions"
+        url = self.base_url + ("/messages" if self.anthropic else "/chat/completions")
         last_err: Exception | None = None
         for attempt in range(retries):
             try:
                 req = urllib.request.Request(
                     url, data=data,
                     headers={
-                        "Authorization": f"Bearer {self.api_key}",
+                        **self.auth_headers(),
                         "Content-Type": "application/json",
                         "Accept": "application/json",
                     },
                 )
                 with self.opener.open(req, timeout=self.timeout) as r:
                     body = json.loads(r.read().decode("utf-8"))
+                if self.anthropic:
+                    text = "\n".join(block["text"] for block in body["content"] if block.get("type") == "text").strip()
+                    if not text:
+                        raise ValueError("模型返回空内容")
+                    return text
                 msg = body["choices"][0]["message"]
                 text = (msg.get("content") or "").strip()
                 if not text:

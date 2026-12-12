@@ -3,13 +3,13 @@
 import os
 import zipfile
 
-BASE = r"D:\录音"
+BASE = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.join(BASE, "dist")
 OUT = os.path.join(OUT_DIR, "carbon-to-silicon-src.zip")
 
 EXCLUDE_DIRS = {".git", "models", "recordings", "logs", ".window-profile",
-                "__pycache__", "dist", ".trash"}
-EXCLUDE_FILES = {"config.json"}
+                "__pycache__", "dist", ".meeting-wiki", ".trash", ".venv", "venv", ".pytest_cache"}
+EXCLUDE_FILES = {"config.json", ".DS_Store", "Thumbs.db", "desktop.ini"}
 
 os.makedirs(OUT_DIR, exist_ok=True)
 if os.path.exists(OUT):

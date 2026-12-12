@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import followups
 import json
 import os
 import shutil
@@ -17,7 +18,7 @@ import time
 
 import numpy as np
 
-from common import get_logger, load_config, resolve_path
+from common import llm_ready, get_logger, load_config, resolve_path
 
 LOG = get_logger("session")
 
@@ -75,6 +76,7 @@ class LiveSession:
         self.started_at = 0.0
         self.ended_at: float | None = None
         self.paused = False
+        self.mic_muted = False
         self.status = "准备中"
         self.error: str | None = None
         self.warnings: list[str] = []
@@ -84,6 +86,11 @@ class LiveSession:
         self.name_map: dict[str, str] = {}       # label -> 显示名（改名/合并后）
         self.markers: list[dict] = []
         self.insights = {"points": [], "actions": [], "issues": []}
+        self._insights_running = False
+        self.review_topic = ""
+        self.wiki = None
+        self.review_error = ""
+        self._review_pending = False
 
         self.post = {"running": False, "progress": "", "done": False, "error": None}
         self._lock = threading.Lock()
@@ -97,18 +104,22 @@ class LiveSession:
     # ------------------------------------------------------------ 设备
 
     def _resolve_devices(self):
-        from voice_record import list_devices
+        from voice_record import list_devices, pick_default
 
         loopbacks, mics = list_devices()
-        by_id = {d["id"]: d for d in loopbacks + mics}
-        self.sys_dev = by_id.get(self.sys_id) if self.sys_id else None
-        self.mic_dev = by_id.get(self.mic_id) if self.mic_id else None
-        if self.sys_dev is None and loopbacks:
-            from voice_record import pick_default
-            self.sys_dev = pick_default(loopbacks, "speaker")
-        if self.mic_dev is None and mics:
-            from voice_record import pick_default
-            self.mic_dev = pick_default(mics, "microphone")
+
+        def resolve(devices, selected, kind, label):
+            if selected == "__none__":
+                return None
+            if not selected:
+                return pick_default(devices, kind)
+            for device in devices:
+                if device["id"] == selected:
+                    return device
+            raise RuntimeError(f"所选的{label}设备已不可用，请重新选择设备")
+
+        self.sys_dev = resolve(loopbacks, self.sys_id, "speaker", "系统声音")
+        self.mic_dev = resolve(mics, self.mic_id, "microphone", "麦克风")
         return loopbacks, mics
 
     # ------------------------------------------------------------ 生命周期
@@ -130,6 +141,7 @@ class LiveSession:
                                  realtime=self.rt)
         self.recorder.start()
         self.started_at = time.time()
+        self._save_sidecar()
         # 设备名先缓存下来：之后每次取快照都不要再碰 COM（跨线程访问会报错）
         for n, t in self.recorder.tracks.items():
             try:
@@ -171,7 +183,7 @@ class LiveSession:
                 if msg is None:
                     continue
                 rms = float(getattr(tr, "level", 0.0) or 0.0)
-                if rms < 1e-4 and not self.paused:
+                if rms < 1e-4 and not self.paused and not (name == "mic" and self.mic_muted):
                     self._silent_since.setdefault(name, now)
                 else:
                     self._silent_since.pop(name, None)
@@ -186,24 +198,61 @@ class LiveSession:
                     self.warnings.append(err)
         # 3) 实时要点（默认每 45 秒、且有新内容时跑一次）
         if (self.live_insights_enabled and self.rt is not None and self.rt.ready
-                and len(self.utterances) >= 3
+                and not self._insights_running
+                and self.utterances
                 and len(self.utterances) != self._last_insight_count
                 and time.time() - self._last_insight_at > 45):
+            self.refresh_insights()
+
+    def refresh_insights(self, topic: str | None = None) -> bool:
+        with self._lock:
+            if self._stop_evt.is_set():
+                return False
+            if topic is not None and topic != self.review_topic:
+                self.review_topic = topic
+                self.insights["topic_questions"] = []
+                self._review_pending = self._insights_running
+            if self._insights_running or not self.utterances:
+                return False
             self._last_insight_at = time.time()
             self._last_insight_count = len(self.utterances)
-            threading.Thread(target=self._run_insights, daemon=True).start()
+            self._insights_running = True
+            self.review_error = ""
+            scope = self.review_topic
+        threading.Thread(target=self._run_insights, args=(scope,), daemon=True).start()
+        return True
 
-    def _run_insights(self):
+    def _run_insights(self, scope):
         try:
             from common import LLMClient
             from insights import live_insights
+            llm_cfg = self.cfg.get("llm", {})
             client = LLMClient(self.cfg)
-            res = live_insights(client, self.utterances)
+            if not client.enabled:
+                return
             with self._lock:
-                if res["points"] or res["actions"] or res["issues"]:
-                    self.insights = res
-        except Exception as e:
-            LOG.warning("实时要点失败：%s", e)
+                utts_copy = [dict(u, speaker=self.name_map.get(u["speaker"], u["speaker"])) for u in self.utterances]
+            res = live_insights(
+                client, utts_copy, topic=scope,
+                knowledge=self.wiki.context(scope + " " + " ".join(u["text"] for u in utts_copy[-3:]), for_review=True)
+                if self.wiki and self.wiki.mode == "learn" else "",
+                auto_actions=bool(llm_cfg.get("auto_actions", True)),
+                auto_issues=bool(llm_cfg.get("auto_issues", True)),
+            )
+            with self._lock:
+                if scope != self.review_topic:
+                    res["topic_questions"] = []
+                    res["detected_topic"] = ""
+                self.insights = res
+        except Exception:
+            self.review_error = "生成失败，请检查 AI 模型连接后刷新。"
+        finally:
+            with self._lock:
+                self._insights_running = False
+                pending = self._review_pending
+                self._review_pending = False
+            if pending:
+                self.refresh_insights()
 
     def _add_utterance(self, item: dict):
         label = item.get("speaker") or "?"
@@ -248,6 +297,16 @@ class LiveSession:
         if self.recorder is not None:
             self.recorder.set_pause(self.paused)
         self.status = "已暂停" if self.paused else ("实时转写中" if self.realtime_enabled else "录音中")
+
+    def set_mic_muted(self, muted: bool):
+        self.mic_muted = bool(muted)
+        if self.recorder is not None:
+            self.recorder.set_mute("mic", self.mic_muted)
+        if self.mic_muted:
+            self._silent_since.pop("mic", None)
+            msg = SILENT_MSG.get("mic")
+            if msg in self.warnings:
+                self.warnings.remove(msg)
 
     def rename_speaker(self, label: str, name: str):
         name = (name or "").strip()
@@ -331,10 +390,13 @@ class LiveSession:
             from common import LLMClient
             from insights import structured_summary, struct_to_markdown
 
+            extra_hotwords = []
             try:
                 res = process_session(self.cfg, self.session_dir, do_summary=False,
                                       do_correct=True, progress=say)
                 utts = res["utterances"]
+                self.post["warning"] = res.get("refine_warning", "")
+                extra_hotwords = res.get("hotwords") or []
             except Exception as e:
                 LOG.warning("精修失败，改用实时转写结果：%s", e)
                 utts = self._fallback_utterances()
@@ -344,18 +406,24 @@ class LiveSession:
             if self.name_map:
                 for u in utts:
                     u["speaker"] = self.name_map.get(u["speaker"], u["speaker"])
-            self._write_transcript(utts)
+            self._write_transcript(utts, hotwords=extra_hotwords)
 
+            auto_summary = bool(self.cfg.get("ui", {}).get("auto_summary", True))
             llm_cfg = self.cfg.get("llm", {})
             client = LLMClient(self.cfg)
-            if client.enabled:
+            if not auto_summary:
+                say("文字稿已生成（设置中已关闭自动生成纪要）")
+            elif client.enabled:
                 say("正在生成会议纪要…")
                 struct = structured_summary(
                     client, utts,
                     detail=llm_cfg.get("detail", "standard"),
                     language=llm_cfg.get("output_language", "auto"),
                     custom_prompt=llm_cfg.get("custom_prompt", ""),
+                    auto_actions=bool(llm_cfg.get("auto_actions", True)),
+                    auto_issues=bool(llm_cfg.get("auto_issues", True)),
                     progress=say)
+                followups.from_summary(self.session_dir, struct)
                 with open(os.path.join(self.session_dir, "summary.json"), "w", encoding="utf-8") as f:
                     json.dump(struct, f, ensure_ascii=False, indent=2)
                 with open(os.path.join(self.session_dir, "summary.md"), "w", encoding="utf-8") as f:
@@ -381,7 +449,7 @@ class LiveSession:
                         "text": u["text"], "track": u.get("track", "")})
         return out
 
-    def _write_transcript(self, utts: list[dict]):
+    def _write_transcript(self, utts: list[dict], hotwords: list[str] | None = None):
         meta = {"title": self.title,
                 "started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.started_at)),
                 "duration": self.elapsed()}
@@ -391,8 +459,11 @@ class LiveSession:
             meta["started_at"] = sj.get("started_at", meta["started_at"])
         except Exception:
             pass
+        payload = {"meta": meta, "utterances": utts}
+        if hotwords:
+            payload["hotwords"] = hotwords
         with open(os.path.join(self.session_dir, "transcript.json"), "w", encoding="utf-8") as f:
-            json.dump({"meta": meta, "utterances": utts}, f, ensure_ascii=False, indent=2)
+            json.dump(payload, f, ensure_ascii=False, indent=2)
         lines = ["# 会议文字稿", "", f"- 会议：{self.title}", f"- 时间：{meta['started_at']}", ""]
         for u in utts:
             from common import fmt_ts
@@ -407,10 +478,17 @@ class LiveSession:
             utts = self.utterances[since:]
             speakers = []
             total = sum(sp["seconds"] for sp in self.speakers.values()) or 1.0
-            last_speaker = self.utterances[-1]["speaker"] if self.utterances else None
+            last_utt = self.utterances[-1] if self.utterances else None
+            last_speaker = last_utt["speaker"] if last_utt else None
+            last_track = last_utt.get("track") if last_utt else None
             sys_level = 0.0
-            if self.recorder is not None and "sys" in self.recorder.tracks:
-                sys_level = level_pct(float(self.recorder.tracks["sys"].level or 0))
+            mic_level = 0.0
+            if self.recorder is not None:
+                if "sys" in self.recorder.tracks:
+                    sys_level = level_pct(float(self.recorder.tracks["sys"].level or 0))
+                if "mic" in self.recorder.tracks:
+                    mic_level = level_pct(float(self.recorder.tracks["mic"].level or 0))
+            active_level = mic_level if last_track == "mic" else (sys_level or mic_level)
             for sp in self.speakers.values():
                 speakers.append({
                     "label": sp["label"],
@@ -421,9 +499,12 @@ class LiveSession:
                     "seconds": sp["seconds"],
                     "percent": round(100.0 * sp["seconds"] / total, 1),
                     "active": sp["label"] == last_speaker and not self.paused,
-                    "level": sys_level if sp["label"] == last_speaker else 0.0,
+                    "level": active_level if sp["label"] == last_speaker else 0.0,
                 })
             insights = dict(self.insights)
+            llm = self.cfg.get("llm", {})
+            review = {"topic": self.review_topic, "error": self.review_error, "auto": self.live_insights_enabled,
+                      "configured": llm_ready(llm)}
 
         tracks = {}
         if self.recorder is not None:
@@ -433,6 +514,7 @@ class LiveSession:
                     "level": level_pct(float(t.level or 0)),
                     "seconds": round(t.frames_written / t.sr, 2) if t.sr else 0,
                     "error": t.error,
+                    "muted": bool(t.mute_evt.is_set()),
                 }
         return {
             "id": self.session_id,
@@ -440,6 +522,8 @@ class LiveSession:
             "dir": self.session_dir,
             "recording": self.recorder is not None and self.ended_at is None,
             "paused": self.paused,
+            "mic_muted": self.mic_muted,
+            "language": self.cfg.get("asr", {}).get("language", "auto"),
             "elapsed": round(self.elapsed(), 2),
             "status": self.status,
             "realtime_ready": bool(self.rt and self.rt.ready),
@@ -450,6 +534,8 @@ class LiveSession:
             "utterance_total": len(self.utterances),
             "markers": self.markers,
             "insights": insights,
+            "review": review,
+            "insights_running": self._insights_running,
             "post": dict(self.post),
             "error": self.error,
         }

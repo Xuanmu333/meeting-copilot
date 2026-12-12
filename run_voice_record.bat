@@ -1,9 +1,12 @@
 @echo off
+setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
 echo === Meeting Recorder ===
 
-if exist "%~dp0python\python.exe" (
+if exist "%~dp0.venv\Scripts\python.exe" (
+    set "PY_EXE=%~dp0.venv\Scripts\python.exe"
+) else if exist "%~dp0python\python.exe" (
     set "PY_EXE=%~dp0python\python.exe"
 ) else if exist "D:\python\python.exe" (
     set "PY_EXE=D:\python\python.exe"
@@ -11,7 +14,7 @@ if exist "%~dp0python\python.exe" (
     set "PY_EXE=python"
 )
 
-where "%PY_EXE%" >nul 2>nul
+"%PY_EXE%" --version >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Python not found: %PY_EXE%
     echo Install Python 3.10+ and run: pip install -r requirements.txt
