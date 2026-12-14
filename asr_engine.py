@@ -107,7 +107,7 @@ class QwenRealtimeEngine(BaseEngine):
 
         folder = resolve_path(QWEN_ASR_DIR)
         if not os.path.isfile(os.path.join(folder, "model.safetensors")):
-            raise FileNotFoundError("千问实时模型缺失，请运行 python setup_models.py")
+            raise FileNotFoundError("Qwen realtime model is missing. Run: python setup_models.py")
         device = "cpu"
         if torch.cuda.is_available():
             device = "cuda"
@@ -144,9 +144,9 @@ class SenseVoiceEngine(BaseEngine):
         key = "sensevoice_model_realtime" if realtime and asr.get("sensevoice_model_realtime") else "sensevoice_model"
         model = resolve_path(asr.get(key, ""))
         tokens = resolve_path(asr.get("sensevoice_tokens", ""))
-        for label, path in (("模型", model), ("词表", tokens)):
+        for label, path in (("model", model), ("tokens", tokens)):
             if not os.path.isfile(path):
-                raise FileNotFoundError(f"SenseVoice {label}缺失：{path}\n先运行：python setup_models.py")
+                raise FileNotFoundError(f"SenseVoice {label} missing: {path}\nRun first: python setup_models.py")
         lang = asr.get("language", "auto")
         self.recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
             model=model,
@@ -209,7 +209,7 @@ class ParaformerEngine(BaseEngine):
         model = resolve_path(asr.get("paraformer_model", ""))
         tokens = resolve_path(asr.get("paraformer_tokens", ""))
         if not (os.path.exists(model) and os.path.exists(tokens)):
-            raise FileNotFoundError(f"Paraformer 模型缺失：{model}\n先运行：python setup_models.py")
+            raise FileNotFoundError(f"Paraformer model missing: {model}\nRun first: python setup_models.py")
         self.recognizer = sherpa_onnx.OfflineRecognizer.from_paraformer(
             paraformer=model,
             tokens=tokens,
@@ -311,4 +311,4 @@ def create_engine(cfg: dict, backend: str | None = None,
         return ParaformerEngine(cfg)
     if backend in ("whisper", "fw", "faster-whisper"):
         return WhisperEngine(cfg, model_override)
-    raise ValueError(f"未知识别引擎：{backend}（可选 sensevoice / paraformer / whisper）")
+    raise ValueError(f"Unknown speech engine: {backend} (choose sensevoice / paraformer / whisper)")

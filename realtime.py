@@ -44,8 +44,8 @@ class RealtimeTranscriber:
         self.prompt = build_prompt(cfg)
 
         spk = cfg.get("speakers", {})
-        self.mic_label = spk.get("mic_label", "我")
-        self.remote_prefix = spk.get("remote_prefix", "远端")
+        self.mic_label = spk.get("mic_label", "Me")
+        self.remote_prefix = spk.get("remote_prefix", "Speaker ")
         self.diarize_mic = bool(cfg.get("diarization", {}).get("diarize_mic", False))
 
         self.q: "queue.Queue" = queue.Queue(maxsize=4000)
@@ -66,7 +66,7 @@ class RealtimeTranscriber:
     def start(self):
         os.makedirs(os.path.dirname(os.path.abspath(self.out_jsonl)), exist_ok=True)
         self._fh = open(self.out_jsonl, "a", encoding="utf-8")
-        self.ui_q.put({"type": "status", "text": "实时转写模型加载中…"})
+        self.ui_q.put({"type": "status", "text": "Loading live transcription model…"})
         self._thread = threading.Thread(target=self._run, name="realtime", daemon=True)
         self._thread.start()
 
@@ -135,7 +135,7 @@ class RealtimeTranscriber:
         try:
             self._load()
             self.ready = True
-            self.ui_q.put({"type": "status", "text": f"{self.engine.name} 已就绪，实时识别中…"})
+            self.ui_q.put({"type": "status", "text": f"{self.engine.name} ready, transcribing live…"})
             while True:
                 try:
                     item = self.q.get(timeout=0.5)
@@ -151,7 +151,7 @@ class RealtimeTranscriber:
         except Exception as e:
             self.error = f"{type(e).__name__}: {e}"
             LOG.error("实时转写出错：%s", self.error)
-            self.ui_q.put({"type": "status", "text": f"实时转写不可用：{self.error}"})
+            self.ui_q.put({"type": "status", "text": f"Live transcription unavailable: {self.error}"})
 
     def _segmenter(self, track: str, frames: np.ndarray, t_rel: float, sr: int):
         st = self._buffers.get(track)

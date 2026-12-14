@@ -303,7 +303,7 @@ class ServerIntegrationTests(unittest.TestCase):
     def test_static_and_bootstrap_and_settings(self):
         status, hdrs, raw = self._req("/")
         self.assertEqual(status, 200)
-        self.assertIn("会议实时转写", raw.decode("utf-8"))
+        self.assertIn("Meeting Copilot", raw.decode("utf-8"))
 
         boot = self._json("/api/bootstrap")
         self.assertTrue(boot["ok"])

@@ -26,7 +26,7 @@ from common import BASE_DIR, get_logger
 LOG = get_logger("app")
 
 # 页面 <title>，也是 Edge 应用窗口的标题
-APP_TITLE = "会议实时转写"
+APP_TITLE = "Carbon to Silicon · Meeting Copilot"
 
 
 def find_app_window(title: str = APP_TITLE) -> int:
@@ -205,9 +205,9 @@ def open_window(url: str, width: int = 1560, height: int = 980) -> bool:
             return True
     LOG.warning("Edge 启动了但界面窗口没有出现（可能是上次残留的 Edge 进程挡住了）")
     show_hint(
-        "界面窗口没有弹出。\n\n"
-        "多半是上次运行残留的 Edge 进程占着窗口。\n"
-        "请先关掉所有 Edge 窗口，再重新双击 run_app.bat。"
+        "The Meeting Copilot window did not open.\n\n"
+        "A leftover Edge process from a previous run is probably holding the window.\n"
+        "Close all Edge windows, then double-click run_app.bat again."
     )
     return False
 
@@ -225,7 +225,7 @@ def show_hint(text: str) -> None:
         try:
             safe = text.replace("\\", "\\\\").replace('"', '\\"')
             subprocess.Popen(
-                ["osascript", "-e", f'display dialog "{safe}" with title "{APP_TITLE}" buttons {{"好"}}'],
+                ["osascript", "-e", f'display dialog "{safe}" with title "{APP_TITLE}" buttons {{"OK"}}'],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )

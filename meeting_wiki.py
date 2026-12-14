@@ -73,7 +73,7 @@ def learn(client, rows, topics, enabled):
     cards = []
     for batch in batches:
         if not enabled():
-            raise RuntimeError("归纳设置已改变")
+            raise RuntimeError("Summarization settings changed")
         reply = client.chat([{"role": "system", "content": PROMPT},
                              {"role": "user", "content": json.dumps({
                                  "已知主题（仅作分类参考，没有对应主题可新增）": topics,
@@ -81,7 +81,7 @@ def learn(client, rows, topics, enabled):
                             max_tokens=2400)
         result = extract_json(reply)
         if not isinstance(result, dict) or not isinstance(result.get("cards"), list):
-            raise ValueError("归纳结果无效")
+            raise ValueError("Invalid summarization result")
         allowed = {i for i, _ in batch}
         for c in result["cards"]:
             if not isinstance(c, dict) or c.get("kind") not in KINDS:
@@ -97,7 +97,7 @@ def learn(client, rows, topics, enabled):
                 if len(names) != 1:
                     continue
                 person = names.pop()
-                if re.fullmatch(r"(?:说话人|远端|本机|麦克风|speaker|参会人|资料原文|我|\?)[\s_#?\-\dA-Z]*", person, re.I):
+                if re.fullmatch(r"(?:说话人|远端|本机|麦克风|speaker|参会人|资料原文|我|\?)[\s_#?\-\dA-Z]*|me", person, re.I):
                     continue
             cards.append({"kind": c["kind"], "topic": c["topic"].strip()[:100],
                           "text": c["text"].strip()[:1000], "person": person,
@@ -127,7 +127,7 @@ refs 是实际采用的材料编号。联系若涉及目录内其他主题，rel
         "content": json.dumps({"目录": related_topics[-30:], "材料": {i: line for i, (_, line) in
                               enumerate(evidence, 1)}}, ensure_ascii=False)}], max_tokens=1800))
     if not isinstance(result, dict) or not isinstance(result.get("claims"), list):
-        raise ValueError("综合结果无效")
+        raise ValueError("Invalid synthesis result")
     out = []
     for c in result["claims"]:
         if not isinstance(c, dict) or c.get("type") not in ("状态", "变化", "缺口", "联系"):
@@ -213,7 +213,7 @@ class GBrain:
         r = subprocess.run([self.exe, *args], cwd=self.root, env=env, stdin=subprocess.DEVNULL,
                            capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
         if r.returncode:
-            raise RuntimeError("GBrain 命令未完成")
+            raise RuntimeError("GBrain command did not finish")
         return r.stdout
 
     def sync(self, pages_dir, changed, removed):
@@ -230,7 +230,7 @@ class GBrain:
             if changed and any(pages_dir.glob("*.md")):
                 data = json.loads(self.run("import", str(pages_dir), *([] if self.hybrid else ["--no-embed"]), "--fresh", "--json").strip().splitlines()[-1])
                 if data.get("errors") or data.get("status") != "success":
-                    raise RuntimeError("GBrain 导入未完成")
+                    raise RuntimeError("GBrain import did not finish")
             self.ready = True
 
     def rank(self, text):
@@ -276,11 +276,11 @@ class MeetingWiki:
 
     def set_mode(self, mode, excluded=None):
         if mode not in MODES:
-            raise ValueError("无效的知识库模式")
+            raise ValueError("Invalid knowledge base mode.")
         if excluded is None:
             excluded = self.policy["excluded"]
         if not isinstance(excluded, list) or not all(isinstance(s, str) for s in excluded):
-            raise ValueError("无效的会议范围")
+            raise ValueError("Invalid meeting scope.")
         atomic(self.store / "settings.json", json.dumps({"mode": mode, "excluded": sorted(set(excluded))}))
 
     def materials(self):
@@ -289,19 +289,19 @@ class MeetingWiki:
 
     def material(self, sid):
         if not re.fullmatch(r"material-[0-9a-f]{24}", sid):
-            raise ValueError("无效的资料编号")
+            raise ValueError("Invalid source ID.")
         path = self.store / "materials" / (sid + ".json")
         if path.is_symlink() or not path.is_file():
-            raise ValueError("找不到资料")
+            raise ValueError("Source not found.")
         return json.loads(path.read_text(encoding="utf-8"))
 
     def import_material(self, title, body, kind):
         if not isinstance(title, str) or not title.strip() or len(title) > 200:
-            raise ValueError("请填写资料标题（最多 200 字）")
+            raise ValueError("Enter a source title (up to 200 characters).")
         if not isinstance(body, str) or not body.strip() or len(body.encode("utf-8")) > 2 * 1024**2 or "\x00" in body:
-            raise ValueError("请导入非空的 UTF-8 文本，每份最多 2 MB")
+            raise ValueError("Import non-empty UTF-8 text, up to 2 MB per file.")
         if kind not in ("资料", "邮件", "Teams 聊天"):
-            raise ValueError("请选择资料来源")
+            raise ValueError("Choose a source type.")
         record = {"title": title.strip(), "kind": kind, "body": body}
         sid = "material-" + slug(json.dumps(record, ensure_ascii=False))
         path = self.store / "materials" / (sid + ".json")
@@ -333,9 +333,9 @@ class MeetingWiki:
                 guard.execute("BEGIN IMMEDIATE")
                 self._update(cfg, mode)
         except sqlite3.OperationalError:
-            self.note = "等待另一窗口更新"
+            self.note = "Waiting for another window to finish updating"
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            self.note = "知识库更新未完成，将自动重试"
+            self.note = "Knowledge base update didn't finish; retrying automatically"
         finally:
             self.busy = False
             self.lock.release()
@@ -462,8 +462,8 @@ class MeetingWiki:
             if path.stem not in pages:
                 path.unlink(missing_ok=True)
         self.entries = entries
-        self.note = ("部分会议归纳未完成，将自动重试" if errors else
-                     "请先配置 AI 模型" if mode == "learn" and not client.enabled else "")
+        self.note = ("Some meeting summaries didn't finish; retrying automatically" if errors else
+                     "Set up an AI model first" if mode == "learn" and not client.enabled else "")
         marker = self.store / "indexed.json"
         previous = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else {}
         manifest = {p.stem: fingerprint(p) for p in docs.glob("*.md")}
@@ -473,7 +473,7 @@ class MeetingWiki:
                 atomic(marker, json.dumps(manifest))
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             self.brain.ready = False
-            self.note = "GBrain 索引待重试，当前使用本地知识页"
+            self.note = "GBrain index will retry; using local knowledge pages for now"
             return
         if not errors:
             self.version = version
@@ -529,7 +529,7 @@ class MeetingWiki:
         mode = policy["mode"]
         counts = dict.fromkeys(KINDS, 0)
         done, last = 0, None
-        state = {"off": "关闭自动整理", "local": "仅建立本地索引", "learn": "等待归纳"}[mode]
+        state = {"off": "Auto-organize off", "local": "Local index only", "learn": "Waiting to summarize"}[mode]
         model = ""
         if mode == "learn":
             client = LLMClient(cfg or {})
@@ -549,15 +549,15 @@ class MeetingWiki:
                 for card in record["cards"]:
                     counts[card["kind"]] += 1
             if not client.enabled:
-                state = "等待配置 AI 模型"
+                state = "Waiting for AI model setup"
             elif not sources:
-                state = "等待会议文字稿或导入资料"
+                state = "Waiting for transcripts or imported sources"
             elif self.busy:
-                state = "正在整理"
+                state = "Organizing…"
             elif done == len(sources):
-                state = "会议归纳已完成"
+                state = "Summaries complete"
         material_ids = self.materials()
-        return {"mode": mode, "scope": self.scope_id(policy), "engine": ("GBrain 混合检索" if self.brain.hybrid else "GBrain 关键词") if self.brain.ready else "本地知识页",
+        return {"mode": mode, "scope": self.scope_id(policy), "engine": ("GBrain hybrid search" if self.brain.hybrid else "GBrain keyword search") if self.brain.ready else "Local knowledge pages",
                 "meetings": sum(sid not in material_ids for sid in sources), "materials": sum(sid in material_ids for sid in sources), "busy": self.busy, "note": self.note,
                 "learning": {"state": state, "model": model, "completed": done, "total": len(sources),
                              "counts": counts, "last_success": last}}

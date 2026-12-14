@@ -112,7 +112,7 @@ class WikiTests(unittest.TestCase):
         self.model.model = "another"
         self.assertEqual(self.w.status({})["learning"]["completed"], 0)
         self.model.enabled = False
-        self.assertEqual(self.w.status({})["learning"]["state"], "等待配置 AI 模型")
+        self.assertEqual(self.w.status({})["learning"]["state"], "Waiting for AI model setup")
 
     def test_successful_empty_extraction_counts_as_completed(self):
         self.meeting("one", "你好")

@@ -1,33 +1,80 @@
-/* 会议实时转写 —— 前端逻辑（无框架，直接操作 DOM） */
+/* Carbon to Silicon · Meeting Copilot — front-end (vanilla JS, no framework) */
 'use strict';
 
-// ---------------------------------------------------------------- 工具
+// =====================================================================
+// Utilities
+// =====================================================================
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad2 = (n) => String(n).padStart(2, '0');
 
 function hms(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
-  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
-  return [h, m, s].map((x) => String(x).padStart(2, '0')).join(':');
+  return [Math.floor(sec / 3600), Math.floor((sec % 3600) / 60), sec % 60].map(pad2).join(':');
 }
 function ms(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
-  const m = Math.floor(sec / 60), s = sec % 60;
-  return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+  return pad2(Math.floor(sec / 60)) + ':' + pad2(sec % 60);
+}
+function fmtDur(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  if (sec < 60) return sec + ' sec';
+  const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+  return h ? `${h}h ${pad2(m)}m` : `${m} min`;
 }
 function clockOf(sec, base) {
   const d = new Date(base + (sec || 0) * 1000);
-  return [d.getHours(), d.getMinutes(), d.getSeconds()].map((x) => String(x).padStart(2, '0')).join(':');
+  return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' });
 }
+function parseTs(s) {
+  if (!s) return null;
+  const d = new Date(String(s).replace(' ', 'T'));
+  return isNaN(d) ? null : d;
+}
+function fmtDate(s, opts) {
+  const d = s instanceof Date ? s : parseTs(s);
+  if (!d) return s || '—';
+  return d.toLocaleDateString('en-US', Object.assign({ month: 'short', day: 'numeric', year: 'numeric' }, opts || {}));
+}
+function fmtTime(s) {
+  const d = s instanceof Date ? s : parseTs(s);
+  return d ? d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }) : '';
+}
+function fmtDateTime(s) {
+  const d = parseTs(s);
+  return d ? `${fmtDate(d)} · ${fmtTime(d)}` : (s || '—');
+}
+function dayGroup(s) {
+  const d = parseTs(s);
+  if (!d) return 'Earlier';
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const that = new Date(d); that.setHours(0, 0, 0, 0);
+  const diff = Math.round((today - that) / 86400000);
+  if (diff <= 0) return 'Today';
+  if (diff === 1) return 'Yesterday';
+  if (diff < 7) return 'Previous 7 days';
+  if (diff < 31) return 'Previous 30 days';
+  return d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+}
+function formatBytes(n) {
+  if (!n) return '0 B';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / (1024 * 1024)).toFixed(1) + ' MB';
+}
+function debounce(fn, wait) {
+  let t;
+  return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), wait); };
+}
+
 function toast(msg, isErr) {
-  const box = $('#toast');
   const el = document.createElement('div');
   el.className = 'toast' + (isErr ? ' err' : '');
   el.textContent = msg;
-  box.appendChild(el);
-  setTimeout(() => el.remove(), isErr ? 5200 : 2600);
+  $('#toast').appendChild(el);
+  setTimeout(() => el.remove(), isErr ? 5200 : 2800);
 }
 
 async function api(path, body) {
@@ -36,90 +83,199 @@ async function api(path, body) {
     : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
   const r = await fetch(path, opt);
   let data = {};
-  try { data = await r.json(); } catch (e) { /* 非 JSON */ }
-  if (!r.ok || data.ok === false) throw new Error(data.error || `请求失败（${r.status}）`);
+  try { data = await r.json(); } catch (e) { /* not JSON */ }
+  if (!r.ok || data.ok === false) throw new Error(data.error || `Request failed (${r.status})`);
   return data;
 }
 
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); }
+  catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    document.execCommand('copy'); ta.remove();
+  }
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => {
+      const res = String(fr.result || '');
+      const idx = res.indexOf(',');
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    fr.onerror = () => reject(new Error('Could not read the file'));
+    fr.readAsDataURL(file);
+  });
+}
+
+// =====================================================================
+// Display mappings (stored data may be Chinese — show English labels)
+// =====================================================================
+const STATUS_CANON = { 'Not started': '未开始', 'In progress': '进行中', 'Done': '已完成' };
+const STATUS_LABEL = { '未开始': 'Not started', '进行中': 'In progress', '已完成': 'Done' };
+const statusCanon = (s) => STATUS_CANON[s] || (STATUS_LABEL[s] ? s : '未开始');
+const statusLabel = (s) => STATUS_LABEL[s] || s || 'Not started';
+const statusTone = (s) => ({ '已完成': 'ok', 'Done': 'ok', '未开始': '', 'Not started': '' }[s] ?? 'accent');
+const TAG_LABEL = { '会议': 'Meeting', '导入': 'Imported' };
+const KIND_LABEL = { '资料': 'Document', '邮件': 'Email', 'Teams 聊天': 'Teams chat' };
+const SOURCE_LABEL = { '本机录音': 'Local recording', '本地导入': 'Imported' };
+const SPEAKER_LABEL = { '资料原文': 'Source text' };
+const ENGINE_LABEL = {
+  'qwen3-asr-0.6b': 'Qwen3-ASR 0.6B', sensevoice: 'SenseVoice', whisper: 'Whisper', paraformer: 'Paraformer',
+};
+const WIKI_KIND_LABEL = { question: 'Questioning methods', case: 'Problems & solutions', person: "People's approaches" };
+function langLabel(code) {
+  if (code === 'zh') return 'Chinese (Mandarin)';
+  if (code === 'en') return 'English';
+  return 'Auto-detect';
+}
+const tagLabel = (t) => TAG_LABEL[t] || t;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function speakerLabel(s) {
+  const n = String(s ?? '');
+  if (SPEAKER_LABEL[n]) return SPEAKER_LABEL[n];
+  if (n === '我') return 'Me';
+  if (n === '主持人') return 'Host';
+  const m = n.match(/^远端\s*(.*)$/);
+  return m ? ('Speaker ' + m[1]).trim() : n;
+}
+// Older recordings were saved with Chinese default titles (e.g. "会议 12-11 07:14").
+function displayTitle(t) {
+  const n = String(t ?? '');
+  const m = n.match(/^(会议|导入音频)\s+(\d{1,2})-(\d{1,2})\s+(\d{1,2}:\d{2})$/);
+  if (!m) return n;
+  return `${m[1] === '会议' ? 'Meeting' : 'Imported audio'} ${MONTHS[Number(m[2]) - 1] || m[2]} ${Number(m[3])}, ${m[4]}`;
+}
+
+// =====================================================================
+// Icons (Lucide-style strokes)
+// =====================================================================
+const svg = (d) => `<svg viewBox="0 0 24 24">${d}</svg>`;
 const ICON = {
-  doc: '<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></svg>',
-  cal: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>',
-  clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
-  users: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20a6 6 0 0 1 12 0"/><circle cx="18" cy="9" r="2.5"/><path d="M16 20a5 5 0 0 1 5-4.5"/></svg>',
-  lang: '<svg viewBox="0 0 24 24"><path d="M4 5h10M9 3v2M6 9c1.5 3 4 5 8 6M12 9c-1.5 3-4 5-8 6M14 20l4-9 4 9M15.5 17h5"/></svg>',
-  spark: '<svg class="spark" viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg>',
-  list: '<svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>',
-  check: '<svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>',
-  warn: '<svg viewBox="0 0 24 24"><path d="M12 4 2 20h20z"/><path d="M12 10v4M12 17h.01"/></svg>',
-  chev: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
-  edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9a2 2 0 0 0-3-3L5 17z"/></svg>',
-  refresh: '<svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></svg>',
-  share: '<svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/></svg>',
-  down: '<svg viewBox="0 0 24 24"><path d="M12 4v12M7 11l5 5 5-5M5 20h14"/></svg>',
-  mail: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>',
-  ppt: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>',
-  task: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8 12 3 3 5-6"/></svg>',
-  chat: '<svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.5 7.2L4 20l1.2-4.6A8 8 0 1 1 21 12z"/></svg>',
-  mic: '<svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
-  play: '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>',
-  trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
-  info: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>',
-  shield: '<svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.4 8.4 8 9 4.6-.6 8-4 8-9V6z"/></svg>',
-  gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/></svg>',
-  cc: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 15h4M13 15h4"/></svg>',
-  plug: '<svg viewBox="0 0 24 24"><path d="M9 3v6M15 3v6M6 9h12v4a6 6 0 0 1-12 0zM12 19v3"/></svg>',
+  doc: svg('<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>'),
+  cal: svg('<rect x="3" y="4" width="18" height="17" rx="2"/><path d="M3 9h18M8 2v4M16 2v4"/>'),
+  clock: svg('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
+  users: svg('<circle cx="9" cy="8" r="3.2"/><path d="M3 20a6 6 0 0 1 12 0"/><circle cx="17.5" cy="9" r="2.4"/><path d="M16 14.2A5 5 0 0 1 21 19"/>'),
+  user: svg('<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>'),
+  lang: svg('<path d="M4 5h9M8.5 3v2M6 9c1.5 3 4 5 7 6M11 9c-1.5 3-4 5-7 6M13 21l4-9 4 9M14.5 18h5"/>'),
+  spark: svg('<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>'),
+  list: svg('<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>'),
+  check: svg('<path d="M20 6 9 17l-5-5"/>'),
+  checkCircle: svg('<circle cx="12" cy="12" r="9"/><path d="m8.5 12 2.5 2.5 4.5-5"/>'),
+  warn: svg('<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>'),
+  chev: svg('<path d="m9 6 6 6-6 6"/>'),
+  chevDown: svg('<path d="m6 9 6 6 6-6"/>'),
+  edit: svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'),
+  refresh: svg('<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>'),
+  copy: svg('<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
+  down: svg('<path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 21h14"/>'),
+  upload: svg('<path d="M12 15V3M7 8l5-5 5 5"/><path d="M20 15v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4"/>'),
+  mail: svg('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>'),
+  ppt: svg('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>'),
+  task: svg('<path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/>'),
+  chat: svg('<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1.1-4.6A8 8 0 1 1 21 12z"/>'),
+  mic: svg('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>'),
+  micOff: svg('<path d="M2 2l20 20"/><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.3V6a3 3 0 0 0-5.9-.7"/><path d="M19 11a7 7 0 0 1-1.2 3.9M5 11a7 7 0 0 0 10.6 6M12 18v3"/>'),
+  play: svg('<path d="M7 4v16l13-8z"/>'),
+  pause: svg('<path d="M9 6v12M15 6v12"/>'),
+  trash: svg('<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/>'),
+  info: svg('<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>'),
+  shield: svg('<path d="M12 3 4 6v6c0 5 3.4 8.4 8 9 4.6-.6 8-4 8-9V6z"/>'),
+  gear: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'),
+  cc: svg('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 13h3M7 16h6M14 13h3"/>'),
+  folder: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
+  more: svg('<circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/>'),
+  plus: svg('<path d="M12 5v14M5 12h14"/>'),
+  search: svg('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>'),
+  home: svg('<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>'),
+  book: svg('<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/>'),
+  wave: svg('<path d="M3 12h2M7 8v8M11 5v14M15 8v8M19 11v2M21 12h0"/>'),
+  sound: svg('<path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/>'),
+  cpu: svg('<rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/>'),
+  flag: svg('<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>'),
+  sliders: svg('<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>'),
+  x: svg('<path d="M18 6 6 18M6 6l12 12"/>'),
+  paperclip: svg('<path d="m21 11-8.6 8.6a5 5 0 0 1-7-7L14 4a3.5 3.5 0 0 1 5 5l-8.6 8.6a2 2 0 0 1-2.8-2.8L15.5 7"/>'),
+  send: svg('<path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/>'),
+  bolt: svg('<path d="M13 2 3 14h9l-1 8 10-12h-9z"/>'),
+  hash: svg('<path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"/>'),
+  archive: svg('<rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8M10 12h4"/>'),
 };
 
-// ---------------------------------------------------------------- 状态
+const AV_COLORS = ['#5b57e6', '#e5484d', '#0d9488', '#d97706', '#2563eb', '#c026d3', '#16a34a', '#0891b2'];
+function avatarColor(name) {
+  let h = 0;
+  for (const ch of String(name || '')) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return AV_COLORS[h % AV_COLORS.length];
+}
+function initials(name) {
+  const n = String(name || '').trim();
+  if (!n || n === '—') return '—';
+  const parts = n.replace(/_/g, ' ').split(/\s+/).filter(Boolean);
+  if (parts.length >= 2 && parts.slice(0, 2).every((p) => /^[A-Za-z?]/.test(p))) {
+    return (parts[0][0] + parts[1][0]).toUpperCase();
+  }
+  return /^[A-Za-z]/.test(n) ? n.slice(0, 2).toUpperCase() : n.slice(0, 1);
+}
+function avatar(name, color, cls = '') {
+  return `<span class="avatar ${cls}" style="--av:${esc(color || avatarColor(name))}">${esc(initials(speakerLabel(name)))}</span>`;
+}
+function avatarStack(speakers, max = 4) {
+  const list = speakers || [];
+  return `<span class="avatar-stack">${list.slice(0, max).map((s) => avatar(s.name, s.color, 'sm')).join('')}${
+    list.length > max ? `<span class="more">+${list.length - max}</span>` : ''}</span>`;
+}
+function emptyState(icon, title, text, actionHtml = '') {
+  return `<div class="empty"><div class="empty-ico">${ICON[icon] || ICON.info}</div><b>${esc(title)}</b>${
+    text ? `<p>${esc(text)}</p>` : ''}${actionHtml}</div>`;
+}
+
+// =====================================================================
+// State
+// =====================================================================
 const S = {
   view: 'live',
   platform: 'win32',
   models: null,
+  llm: { enabled: false, model: '' },
+  realtimeBackend: '',
   asr: { backend: 'sensevoice', language: 'auto' },
   ui: { subtitle: true, font_size: 15, auto_summary: true },
   subtitle: true,
   devices: { loopbacks: [], mics: [], default_sys: null, default_mic: null },
-  live: null,          // 服务端快照
-  utts: [],            // 已收到的实时转写
+  live: null,
+  utts: [],
   since: 0,
-  base: Date.now(),    // 会议开始时刻（毫秒），用于把相对秒换成墙上时钟
-  liveTab: 'text',
+  base: Date.now(),
+  sideTab: 'copilot',
   onlyMarked: false,
   liveSearch: '',
   _uttRenderKey: '',
   sessions: [],
   trashCount: 0,
-  histPage: 1,
   histQuery: '',
   histSort: 'recent',
-  selId: null,
-  selDetail: null,
-  histTab: 'text',
   notesId: null,
   notesDetail: null,
-  notesTab: 'notes',
+  notesTab: 'summary',
+  notesSearch: '',
+  wikiJump: null,
   settings: null,
   setTab: 'ai',
+  kbTab: 'ask',
   kbHits: [],
   kbHistory: [],
+  wikiStatus: null,
   pollTimer: null,
   probeTimer: null,
   settingsProbeTimer: null,
   settingsProbeId: null,
+  jobTimer: null,
   busy: false,
 };
 
-function langLabel(code) {
-  if (code === 'zh') return '中文（普通话）';
-  if (code === 'en') return 'English';
-  return '自动（中英混说）';
-}
-function formatBytes(n) {
-  if (!n) return '0 B';
-  if (n < 1024) return n + ' B';
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
-  return (n / (1024 * 1024)).toFixed(1) + ' MB';
-}
 function stopSettingsProbe() {
   if (S.settingsProbeTimer) { clearInterval(S.settingsProbeTimer); S.settingsProbeTimer = null; }
   if (S.settingsProbeId) {
@@ -128,103 +284,278 @@ function stopSettingsProbe() {
   }
 }
 
-// ---------------------------------------------------------------- 导航
+// =====================================================================
+// Navigation, breadcrumbs, chrome
+// =====================================================================
+const VIEWS = ['live', 'notes', 'history', 'kb', 'followups', 'settings'];
+
 function showView(v, skipHash) {
+  if (!VIEWS.includes(v)) v = 'live';
   if (S.view === 'settings' && v !== 'settings') stopSettingsProbe();
   S.view = v;
-  $('.content').scrollTop = 0;
+  closeMenu();
+  $('#content').scrollTop = 0;
   const section = v === 'notes' ? 'history' : v;
-  $$('.nav-item').forEach(n => {
-    n.classList.toggle('active', n.dataset.view === section);
-    if (n.dataset.view === section) n.setAttribute('aria-current', 'page');
-    else n.removeAttribute('aria-current');
+  $$('.nav-item[data-view]').forEach((n) => {
+    const on = n.dataset.view === section;
+    n.classList.toggle('active', on);
+    if (on) n.setAttribute('aria-current', 'page'); else n.removeAttribute('aria-current');
   });
   $$('.view').forEach((s) => s.classList.toggle('hidden', s.id !== 'view-' + v));
-  if (!skipHash && location.hash.slice(1) !== v) location.hash = v;
+  const hash = v === 'notes' && S.notesId ? 'notes:' + S.notesId : v;
+  if (!skipHash && location.hash.slice(1) !== hash) history.replaceState(null, '', '#' + hash);
+  clearTimeout(S.wikiTimer);
   if (v === 'notes') loadNotes();
   if (v === 'history') loadHistory();
   if (v === 'followups') refreshFollowups();
   if (v === 'settings') loadSettings();
-  clearTimeout(S.wikiTimer);
-  if (v === 'kb') { $('#wikiSources').open = false; delete $('#wikiSourceList').dataset.loaded; loadWiki(); }
-  if (v !== 'live') stopProbe();
-  else startProbe();
+  if (v === 'kb') { $('#wikiSources').open = false; delete $('#wikiSourceList').dataset.loaded; loadWiki(); renderChatWelcome(); }
+  if (v === 'live') { startProbe(); renderHome(); } else stopProbe();
+  renderChrome();
+  renderRecent();
 }
 
-// ---------------------------------------------------------------- 实时转写：空闲态
+function openMeeting(id, opts = {}) {
+  S.notesId = id;
+  S.notesTab = opts.tab || 'summary';
+  S.notesSearch = '';
+  if (opts.jump) S.wikiJump = opts.jump;
+  if (S.view === 'notes') { history.replaceState(null, '', '#notes:' + id); loadNotes(); renderRecent(); } else showView('notes');
+}
+
+function renderChrome() {
+  const crumbs = [];
+  const st = S.live;
+  if (S.view === 'live') {
+    crumbs.push(['Home', '#live']);
+    if (st && st.recording) crumbs.push(['Live meeting']);
+    else if (st && (st.post.running || st.post.done)) crumbs.push(['Processing']);
+  } else if (S.view === 'history') crumbs.push(['Meetings']);
+  else if (S.view === 'notes') {
+    crumbs.push(['Meetings', '#history']);
+    crumbs.push([S.notesDetail && S.notesDetail.id === S.notesId ? displayTitle(S.notesDetail.title) : 'Meeting']);
+  } else if (S.view === 'followups') crumbs.push(['Action items']);
+  else if (S.view === 'kb') crumbs.push(['Knowledge']);
+  else if (S.view === 'settings') crumbs.push(['Settings']);
+  $('#crumbs').innerHTML = crumbs.map(([label, href], i) => {
+    const last = i === crumbs.length - 1;
+    return (i ? '<span class="sep">/</span>' : '') +
+      (last || !href ? `<span class="${last ? 'cur' : ''}">${esc(label)}</span>` : `<a href="${href}">${esc(label)}</a>`);
+  }).join('');
+
+  const recording = !!(st && st.recording);
+  $('#navLiveDot').classList.toggle('hidden', !recording);
+  const ind = $('#recIndicator');
+  ind.classList.toggle('hidden', !recording || S.view === 'live');
+  if (recording) $('#recIndicatorText').textContent = (st.paused ? 'Paused · ' : 'Recording · ') + hms(st.elapsed);
+  $('#topStatus').textContent = S.view === 'live' && !st ? (S.llm.enabled ? '' : '') : '';
+}
+
+function renderRecent() {
+  const box = $('#recentList');
+  const list = (S.sessions || []).slice(0, 7);
+  box.innerHTML = list.map((s) => `
+    <button class="recent-item ${S.view === 'notes' && s.id === S.notesId ? 'active' : ''}" data-id="${esc(s.id)}" type="button" title="${esc(displayTitle(s.title))}">
+      <span class="ri-dot ${s.has_summary ? 'ok' : ''}"></span><span>${esc(displayTitle(s.title))}</span>
+    </button>`).join('') || '<div class="recent-empty">No meetings yet</div>';
+  $$('.recent-item', box).forEach((b) => (b.onclick = () => openMeeting(b.dataset.id)));
+  $('#navMeetingCount').textContent = S.sessions.length || '';
+}
+
+function renderSystemCard() {
+  const models = S.models;
+  const engineOk = models ? models.ready : false;
+  const engineName = ENGINE_LABEL[S.realtimeBackend] || ENGINE_LABEL[S.asr.backend] || 'Local engine';
+  $('#sysEngineDot').className = 'sdot ' + (models ? (engineOk ? 'ok' : 'warn') : '');
+  $('#sysEngine').textContent = models ? (engineOk ? `${engineName} ready` : 'Speech models missing') : 'Checking speech engine…';
+  $('#sysAiDot').className = 'sdot ' + (S.llm.enabled ? 'ok' : 'warn');
+  $('#sysAi').textContent = S.llm.enabled ? (S.llm.model || 'AI model connected') : 'AI model not configured';
+  $('#engineBadge').textContent = engineName;
+}
+
+// =====================================================================
+// Home (idle dashboard)
+// =====================================================================
+function greeting() {
+  const h = new Date().getHours();
+  return h < 5 ? 'Working late' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+}
+
 function renderModelBanner() {
   const el = $('#modelBanner');
-  if (!el) return;
-  if (!S.models || S.models.ready) {
-    el.classList.add('hidden');
-    el.innerHTML = '';
-    return;
-  }
-  const missing = (S.models.missing || []).join('、') || '识别或声纹模型';
+  if (!S.models || S.models.ready) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+  const missing = (S.models.missing || []).join(', ') || 'speech or speaker models';
   el.classList.remove('hidden');
-  el.innerHTML = `${ICON.warn}<div><b>本地语音模型尚未下载</b>：缺少 ${esc(missing)}。仍可先录音保存，但实时转写和会后识别需先运行 <code>python setup_models.py</code> 下载模型。</div>`;
+  el.innerHTML = `${ICON.warn}<div><b>Local speech models are not installed.</b> Missing: ${esc(missing)}. You can still record, but live and post-meeting transcription need <code>python setup_models.py</code>.</div>`;
 }
 
+function renderHome() {
+  $('#homeGreeting').textContent = greeting();
+  $('#homeDate').textContent = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
+  renderReadiness();
+  renderHomeStats();
+  renderHomeRecent();
+  renderHomeFollowups();
+}
+
+function renderReadiness() {
+  const items = [];
+  const mics = S.devices.mics || [], loops = S.devices.loopbacks || [];
+  const micSel = $('#selMic').value;
+  const micName = (mics.find((d) => d.id === micSel) || mics[0] || {}).name;
+  items.push(mics.length
+    ? ['ok', 'Microphone', micName || 'Detected']
+    : ['warn', 'Microphone', 'No microphone detected. Connect a headset and refresh.']);
+  items.push(loops.length
+    ? ['ok', 'System audio', `${loops.length} loopback device${loops.length > 1 ? 's' : ''} available`]
+    : ['off', 'System audio', S.platform === 'darwin'
+      ? 'Not available on macOS by default. Install BlackHole to capture remote audio.'
+      : 'No loopback device found. Enable Stereo Mix to capture remote audio.']);
+  const engine = ENGINE_LABEL[S.realtimeBackend] || 'Local engine';
+  items.push(!S.models ? ['off', 'Speech models', 'Checking…'] : S.models.ready
+    ? ['ok', 'Speech models', `${engine} and speaker models ready`]
+    : ['warn', 'Speech models', `Missing ${(S.models.missing || []).length} model(s). Run python setup_models.py`]);
+  items.push(S.llm.enabled
+    ? ['ok', 'AI model', S.llm.model || 'Connected']
+    : ['warn', 'AI model', 'Not configured. <a href="#settings">Connect a provider</a> for notes and copilot.']);
+  const ready = items.filter((i) => i[0] === 'ok').length;
+  const badge = $('#readyBadge');
+  badge.textContent = `${ready}/${items.length} ready`;
+  badge.className = 'badge ' + (ready === items.length ? 'ok' : 'warn');
+  $('#readinessList').innerHTML = items.map(([tone, title, text]) => `
+    <li><span class="ck-ico ${tone}">${tone === 'ok' ? ICON.check : tone === 'warn' ? '<svg viewBox="0 0 24 24"><path d="M12 7v6M12 17h.01"/></svg>' : '<svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg>'}</span>
+      <span class="ck-text"><b>${esc(title)}</b><span>${title === 'AI model' && tone === 'warn' ? text : esc(text)}</span></span></li>`).join('');
+}
+
+function renderHomeStats() {
+  const sessions = S.sessions || [];
+  const seconds = sessions.reduce((a, s) => a + (s.duration || 0), 0);
+  const withNotes = sessions.filter((s) => s.has_summary).length;
+  const items = (typeof trackedItems !== 'undefined' ? trackedItems : []);
+  const open = items.filter((i) => i.state !== 'closed').length;
+  const today = localDay();
+  const overdue = items.filter((i) => i.state !== 'closed' && i.due && i.due < today).length;
+  const hours = seconds / 3600;
+  $('#homeStats').innerHTML = [
+    ['cal', 'Meetings', sessions.length, ''],
+    ['clock', 'Time captured', hours >= 1 ? hours.toFixed(1) : Math.round(seconds / 60), hours >= 1 ? 'hours' : 'min'],
+    ['spark', 'Notes generated', withNotes, sessions.length ? `of ${sessions.length}` : ''],
+    ['task', 'Open action items', open, overdue ? `${overdue} overdue` : '', overdue ? 'warn' : ''],
+  ].map(([ic, label, value, unit, tone]) => `
+    <div class="stat ${tone || ''}"><div class="stat-label">${ICON[ic]}${esc(label)}</div>
+      <div class="stat-value">${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ''}</div></div>`).join('');
+}
+
+function meetingRow(s) {
+  return `<button class="row-item" data-id="${esc(s.id)}" type="button">
+    <span class="ri-ico">${s.source === 'Imported' || (s.tags || []).includes('导入') ? ICON.upload : ICON.wave}</span>
+    <span class="ri-main"><span class="ri-title">${esc(displayTitle(s.title))}</span>
+      <span class="ri-sub">${esc(fmtDateTime(s.started_at))} · ${esc(fmtDur(s.duration))}</span></span>
+    <span class="ri-end">${avatarStack(s.speakers, 3)}${s.has_summary ? '<span class="badge ok">Notes</span>' : ''}</span>
+  </button>`;
+}
+
+function renderHomeRecent() {
+  const list = (S.sessions || []).slice(0, 5);
+  $('#homeRecent').innerHTML = list.map(meetingRow).join('') ||
+    emptyState('cal', 'No meetings yet', 'Start your first meeting above, or import an existing recording.');
+  $$('#homeRecent .row-item').forEach((b) => (b.onclick = () => openMeeting(b.dataset.id)));
+}
+
+function followupTiming(i) {
+  const today = localDay();
+  if (!i.due) return ['', 'No date'];
+  if (i.state === 'closed') return ['', fmtDate(i.due)];
+  if (i.due < today) return ['err', 'Overdue · ' + fmtDate(i.due, { year: undefined })];
+  if (i.due === today) return ['warn', 'Due today'];
+  return ['', fmtDate(i.due, { year: undefined })];
+}
+
+function renderHomeFollowups() {
+  const items = (typeof trackedItems !== 'undefined' ? trackedItems : []).filter((i) => i.state !== 'closed');
+  items.sort((a, b) => (a.due || '9999') < (b.due || '9999') ? -1 : 1);
+  $('#homeFollowups').innerHTML = items.slice(0, 5).map((i) => {
+    const [tone, label] = followupTiming(i);
+    return `<button class="row-item" data-item="${esc(i.id)}" type="button">
+      <span class="ri-ico">${ICON.task}</span>
+      <span class="ri-main"><span class="ri-title">${esc(i.title)}</span>
+        <span class="ri-sub">${esc(i.owner || 'Unassigned')}</span></span>
+      <span class="ri-end"><span class="badge ${tone}">${esc(label)}</span></span></button>`;
+  }).join('') || emptyState('checkCircle', 'You’re all caught up', 'Action items from your meetings will show up here.');
+  $$('#homeFollowups [data-item]').forEach((b) => (b.onclick = () => {
+    const item = trackedItems.find((i) => i.id === b.dataset.item);
+    if (item) followupForm(item);
+  }));
+}
+
+async function loadKbMini() {
+  try {
+    const w = await api('/api/wiki');
+    S.wikiStatus = w;
+    const modeLabel = { off: 'Off', local: 'Local index', learn: 'Auto-summarize' }[w.mode] || w.mode;
+    $('#kbMini').innerHTML = `
+      <div class="km-row"><span>Indexing</span><b>${esc(modeLabel)}</b></div>
+      <div class="km-row"><span>Meetings indexed</span><b>${w.meetings || 0}</b></div>
+      <div class="km-row"><span>Documents</span><b>${w.materials || 0}</b></div>
+      <button class="btn secondary sm" type="button" id="kbMiniAsk">${ICON.chat} Ask your meetings</button>`;
+    $('#kbMiniAsk').onclick = () => { S.kbTab = 'ask'; showView('kb'); };
+  } catch (e) {
+    $('#kbMini').innerHTML = '<div class="muted sm">Knowledge base unavailable.</div>';
+  }
+}
+
+// ---- devices & level probes
 function fillDevices() {
   const selSys = $('#selSys'), selMic = $('#selMic');
   const sysOpts = S.devices.loopbacks.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`);
-  if (sysOpts.length) sysOpts.push('<option value="__none__">（不录系统声音）</option>');
-  else sysOpts.push('<option value="__none__">（未检测到回环设备 / 仅录麦克风）</option>');
+  sysOpts.push(`<option value="__none__">${S.devices.loopbacks.length ? 'Don’t record system audio' : 'No loopback device — microphone only'}</option>`);
   selSys.innerHTML = sysOpts.join('');
-
   const micOpts = S.devices.mics.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`);
-  if (micOpts.length) micOpts.push('<option value="__none__">（不录麦克风）</option>');
-  else micOpts.push('<option value="__none__">（没有找到麦克风）</option>');
+  micOpts.push(`<option value="__none__">${S.devices.mics.length ? 'Don’t record microphone' : 'No microphone found'}</option>`);
   selMic.innerHTML = micOpts.join('');
 
   if (S.devices.default_sys && S.devices.loopbacks.some((d) => d.id === S.devices.default_sys)) selSys.value = S.devices.default_sys;
   if (S.devices.default_mic && S.devices.mics.some((d) => d.id === S.devices.default_mic)) selMic.value = S.devices.default_mic;
 
-  if (!S.devices.loopbacks.length) {
-    $('#hintSys').innerHTML = S.platform === 'darwin'
-      ? 'macOS 默认不提供系统回环；如需录远端声音可安装 BlackHole 虚拟声卡，仅录麦克风可直接开始。'
-      : '未检测到回环设备，请在系统声音设置中启用立体声混音或检查输出设备。';
-  } else {
-    $('#hintSys').textContent = '选择回环设备，播放测试语音时这里应该有跳动';
-  }
+  $('#hintSys').textContent = S.devices.loopbacks.length
+    ? 'Pick a loopback device. Playing the test sound should move the level bar.'
+    : S.platform === 'darwin'
+      ? 'macOS has no built-in loopback. Install BlackHole to capture remote audio, or record the microphone only.'
+      : 'No loopback device detected. Enable Stereo Mix in your sound settings.';
+  $('#btnPlayTest').classList.toggle('hidden', !S.devices.loopbacks.length);
 
   const chip = $('#micChip');
-  if (!S.devices.mics.length) { chip.textContent = '未检测到麦克风'; chip.className = 'chip warn'; }
-  else { chip.textContent = '已连接'; chip.className = 'chip ok'; }
   if (!S.devices.mics.length) {
-    $('#hintMic').innerHTML = '系统里没有可用麦克风。插好耳机后点下面的按钮重新检测。' +
-      '<button class="btn ghost sm" id="btnRescan" style="margin-left:8px">重新检测设备</button>';
+    chip.textContent = 'Not detected'; chip.className = 'badge warn';
+    $('#hintMic').innerHTML = 'No microphone available. Connect a headset, then <a class="link" href="#" id="btnRescan">rescan devices</a>.';
     const b = $('#btnRescan');
-    if (b) b.onclick = async () => { await refreshDevices(); toast('设备列表已刷新'); };
+    if (b) b.onclick = async (e) => { e.preventDefault(); await refreshDevices(); toast('Device list refreshed'); };
   } else {
-    $('#hintMic').textContent = '对着麦克风说话，这里应该有跳动';
+    chip.innerHTML = '<span class="bdot"></span>Connected'; chip.className = 'badge ok';
+    $('#hintMic').textContent = 'Speak into your microphone — the level bar should move.';
   }
 }
 
 async function refreshDevices() {
   const d = await api('/api/devices');
-  S.devices = {
-    loopbacks: d.loopbacks, mics: d.mics,
-    default_sys: d.default_sys, default_mic: d.default_mic,
-  };
+  S.devices = { loopbacks: d.loopbacks, mics: d.mics, default_sys: d.default_sys, default_mic: d.default_mic };
   fillDevices();
   startProbe();
+  renderReadiness();
 }
 
 function startProbe() {
   stopProbe();
-  if (S.live && S.live.recording) return;
+  if (S.view !== 'live' || (S.live && S.live.recording)) return;
   const sysId = $('#selSys').value, micId = $('#selMic').value;
   if (sysId && sysId !== '__none__') api('/api/devices/probe/start', { id: sysId }).catch(() => {});
   if (micId && micId !== '__none__' && micId !== sysId) api('/api/devices/probe/start', { id: micId }).catch(() => {});
   S.probeTimer = setInterval(pollProbe, 180);
 }
-
 function stopProbe() {
   if (S.probeTimer) { clearInterval(S.probeTimer); S.probeTimer = null; }
   api('/api/devices/probe/stop', {}).catch(() => {});
 }
-
 async function pollProbe() {
   const sysId = $('#selSys').value, micId = $('#selMic').value;
   try {
@@ -234,25 +565,31 @@ async function pollProbe() {
     ]);
     $('#meterSys').style.width = a ? Math.round((a.level || 0) * 100) + '%' : '0%';
     $('#meterMic').style.width = b ? Math.round((b.level || 0) * 100) + '%' : '0%';
-  } catch (e) { /* 忽略 */ }
+  } catch (e) { /* ignore */ }
+}
+
+function defaultTitle() {
+  const n = new Date();
+  return `Meeting ${n.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}, ${pad2(n.getHours())}:${pad2(n.getMinutes())}`;
 }
 
 async function startMeeting() {
   if (S.busy) return;
-  const title = $('#startTitle').value.trim();
   const btn = $('#btnStart');
   S.busy = true; btn.disabled = true;
-  $('#startMsg').textContent = '正在启动（首次要加载识别模型，约 10 秒）…';
+  $('#startMsg').textContent = 'Starting… the first run loads the speech model (about 10 s).';
   try {
     stopProbe();
     const res = await api('/api/session/start', {
-      title, sys_id: $('#selSys').value, mic_id: $('#selMic').value,
+      title: $('#startTitle').value.trim(), sys_id: $('#selSys').value, mic_id: $('#selMic').value,
       realtime: $('#optRealtime').checked, live_insights: $('#optInsights').checked,
       review_topic: $('#startTopic').value.trim(),
     });
     S.live = res.state;
-    S.utts = []; S.since = 0;
+    S.utts = []; S.since = 0; S._uttRenderKey = '';
     S.base = Date.now() - (S.live.elapsed || 0) * 1000;
+    $('#startMsg').textContent = '';
+    if (S.view !== 'live') showView('live');
     renderLive();
     startPolling();
   } catch (e) {
@@ -264,12 +601,13 @@ async function startMeeting() {
   }
 }
 
-// ---------------------------------------------------------------- 实时转写：轮询与渲染
+// =====================================================================
+// Live session: polling & rendering
+// =====================================================================
 function startPolling() {
   stopPolling();
   const tick = async () => {
     await pollState();
-    // 空闲时放慢一点，别白占 CPU
     S.pollTimer = setTimeout(tick, (S.live && S.live.recording) ? 700 : 2500);
   };
   tick();
@@ -288,7 +626,6 @@ async function pollState() {
     const st = res.state;
     const before = S.live;
     S.live = st;
-    // 新接手一场会议（别的窗口开的）：重置累积，并重新从 0 拉取
     if (before && before.id !== st.id) {
       S.utts = []; S.since = 0; S._uttRenderKey = '';
       const full = await api('/api/state?since=0');
@@ -301,92 +638,95 @@ async function pollState() {
       S.utts = S.utts.concat(st.utterances);
       S.since += st.utterances.length;
     }
-    if (st.recording) {
-      S.base = Date.now() - (st.elapsed || 0) * 1000;
-    }
+    if (st.recording) S.base = Date.now() - (st.elapsed || 0) * 1000;
+    const wasDone = before && before.post && before.post.done;
     renderLive();
-  } catch (e) { /* 轮询失败不打断界面 */ }
+    if (st.post && st.post.done && !wasDone) refreshSessions();
+  } catch (e) { /* keep UI alive on transient errors */ }
 }
 
 function renderLive() {
   const st = S.live;
   const idle = $('#live-idle'), run = $('#live-running'), done = $('#live-done');
-  if (!st) { idle.classList.remove('hidden'); run.classList.add('hidden'); done.classList.add('hidden'); return; }
+  if (!st) {
+    idle.classList.remove('hidden'); run.classList.add('hidden'); done.classList.add('hidden');
+    renderChrome();
+    return;
+  }
   const recording = st.recording;
-  idle.classList.toggle('hidden', recording || !!st.post.running || st.post.done);
+  const post = st.post.running || st.post.done;
+  idle.classList.toggle('hidden', recording || post);
   run.classList.toggle('hidden', !recording);
-  done.classList.toggle('hidden', recording || !(st.post.running || st.post.done));
+  done.classList.toggle('hidden', recording || !post);
   if (recording) renderRunning(st);
-  else if (st.post.running || st.post.done) renderDone(st);
+  else if (post) renderDone(st);
+  renderChrome();
 }
 
 function renderRunning(st) {
-  $('#liveTitle').textContent = st.title;
+  $('#liveTitle').textContent = displayTitle(st.title);
   const pill = $('#livePill');
-  pill.className = 'pill' + (st.paused ? ' paused' : '');
-  pill.querySelector('b').textContent = st.paused ? '已暂停' : '会议进行中';
+  pill.className = 'sb-status' + (st.paused ? ' paused' : '');
+  pill.querySelector('b').textContent = st.paused ? 'Paused' : 'Recording';
   $('#liveTimer').textContent = hms(st.elapsed);
   $('#liveLang').textContent = langLabel(st.language || (S.asr && S.asr.language));
-  $('#barState').textContent = st.status || '实时转写中';
+  $('#barState').textContent = st.status || 'Listening…';
 
-  // 顶部波形（优先系统声音电平，仅录麦克风时退回麦克风电平）
   const sysLv = st.tracks && st.tracks.sys ? st.tracks.sys.level : 0;
   const micLv = st.tracks && st.tracks.mic ? st.tracks.mic.level : 0;
-  const waveLv = Math.max(sysLv, micLv);
+  const lv = st.paused ? 0 : Math.max(sysLv, micLv);
   const wave = $('#liveWave');
-  if (!wave.children.length) {
-    wave.innerHTML = Array.from({ length: 28 }, () => '<i></i>').join('');
-  }
+  if (!wave.children.length) wave.innerHTML = Array.from({ length: 22 }, () => '<i></i>').join('');
   $$('#liveWave i').forEach((bar, i) => {
     const k = Math.abs(Math.sin((i + 1) * 0.9 + st.elapsed * 3));
-    bar.style.height = Math.max(3, Math.round(waveLv * 22 * (0.45 + 0.55 * k))) + 'px';
+    bar.style.height = Math.max(3, Math.round(lv * 18 * (0.45 + 0.55 * k))) + 'px';
   });
 
-  // 告警
   $('#liveWarnings').innerHTML = (st.warnings || []).map((w) =>
     `<div class="warn-bar">${ICON.warn}<span>${esc(w)}</span></div>`).join('');
 
-  // 说话人
-  $('#spkCount').textContent = `(${st.speakers.length})`;
-  $('#speakerList').innerHTML = st.speakers.map((sp) => {
-    const bars = Array.from({ length: 6 }, (_, i) => {
-      const h = sp.active ? Math.max(4, Math.round(sp.level * 16 * (0.4 + 0.6 * Math.abs(Math.sin(i * 1.7 + st.elapsed * 4))))) : 4;
-      return `<i style="height:${h}px"></i>`;
-    }).join('');
-    return `<div class="speaker-row ${sp.active ? 'active' : ''}">
-      <div class="speaker-avatar" style="--speaker-color:${esc(sp.color)}">${esc(sp.initials)}</div>
-      <div class="spk-info">
-        <div class="spk-name-line">
-          <div class="spk-name">${esc(sp.name)}</div>
-          ${sp.active ? '<span class="speaking-pill">发言中</span>' : ''}
-        </div>
-        <div class="spk-sub-row">
-          ${sp.role ? `<span class="spk-role">${esc(sp.role)}</span>` : '<span class="spk-role">在线</span>'}
-          ${sp.active ? `<div class="bars">${bars}</div>` : ''}
-        </div>
-      </div>
-    </div>`;
-  }).join('') || '<div class="empty-hint">还没有人说话</div>';
-
+  renderSpeakers(st);
   renderTranscript(st);
   renderReview(st);
-  renderTalkTime(st);
+  renderHighlights(st);
 
-  // 底部
   const dev = st.tracks && (st.tracks.sys || st.tracks.mic);
-  $('#barDevice').textContent = dev ? dev.name : '未连接音频';
-  $('#btnPause').classList.toggle('on', st.paused);
-  $('#icoPause').innerHTML = st.paused ? '<path d="M8 5v14l11-7z"/>' : '<path d="M9 6v12M15 6v12"/>';
-  const lblPause = $('#lblPause');
-  if (lblPause) lblPause.textContent = st.paused ? '继续' : '暂停';
+  $('#barDevice').textContent = dev ? dev.name : 'No audio source';
+  $('#icoPause').innerHTML = st.paused ? '<path d="M7 4v16l13-8z"/>' : '<path d="M9 6v12M15 6v12"/>';
+  $('#lblPause').textContent = st.paused ? 'Resume' : 'Pause';
   const hasMic = !!(st.tracks && st.tracks.mic);
   const micBtn = $('#btnMicToggle');
   micBtn.disabled = !hasMic;
   micBtn.classList.toggle('muted', !!st.mic_muted);
-  $('#lblMicToggle').textContent = st.mic_muted ? '已静音' : '麦克风';
+  micBtn.classList.toggle('on', hasMic && !st.mic_muted);
+  $('#icoMic').innerHTML = st.mic_muted
+    ? '<path d="M2 2l20 20"/><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.3V6a3 3 0 0 0-5.9-.7"/><path d="M19 11a7 7 0 0 1-1.2 3.9M5 11a7 7 0 0 0 10.6 6M12 18v3"/>'
+    : '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>';
+  $('#lblMicToggle').textContent = !hasMic ? 'No mic' : st.mic_muted ? 'Muted' : 'Mic on';
   $('#btnSubtitle').classList.toggle('on', S.subtitle !== false);
-  const refBtn = $('#btnRefreshInsights');
-  if (refBtn) refBtn.disabled = !!st.insights_running || !S.utts.length;
+  $('#btnRefreshInsights').disabled = !!st.insights_running || !S.utts.length;
+}
+
+function renderSpeakers(st) {
+  const speakers = st.speakers || [];
+  $('#spkCount').textContent = speakers.length;
+  const sorted = speakers.slice().sort((a, b) => b.seconds - a.seconds);
+  $('#talkBar').innerHTML = sorted.map((s) =>
+    `<i style="width:${s.percent}%;background:${esc(s.color)}" title="${esc(s.name)} ${s.percent}%"></i>`).join('');
+  $('#speakerList').innerHTML = speakers.map((sp) => {
+    const bars = Array.from({ length: 5 }, (_, i) => {
+      const h = Math.max(3, Math.round(sp.level * 12 * (0.4 + 0.6 * Math.abs(Math.sin(i * 1.7 + st.elapsed * 4)))));
+      return `<i style="height:${h}px"></i>`;
+    }).join('');
+    return `<div class="speaker-row ${sp.active ? 'active' : ''}">
+      ${avatar(sp.name, sp.color)}
+      <div style="min-width:0">
+        <div class="spk-name">${esc(speakerLabel(sp.name))} ${sp.active ? `<span class="bars">${bars}</span>` : ''}</div>
+        <div class="spk-sub">${sp.active ? '<span class="speaking">Speaking</span>' : esc(sp.role === '主持人' ? 'Host' : (sp.role || 'Participant'))}</div>
+      </div>
+      <div class="spk-stat"><b>${sp.percent}%</b>${ms(sp.seconds)}</div>
+    </div>`;
+  }).join('') || emptyState('users', 'No speakers yet', 'Speakers appear as soon as someone talks.');
 }
 
 function liveSpeakerTurns() {
@@ -396,17 +736,14 @@ function liveSpeakerTurns() {
     if (u.speaker !== previousSpeaker) turn = null;
     previousSpeaker = u.speaker;
     if (S.onlyMarked && !u.marked) continue;
-    if (!turn) {
-      turn = { speaker: u.speaker, t: u.t, text: '', marked: false };
-      turns.push(turn);
-    }
+    if (!turn) { turn = { speaker: u.speaker, t: u.t, text: '', marked: false }; turns.push(turn); }
     const text = u.text.trim();
     if (/[a-z0-9,.!?]$/i.test(turn.text) && /^[a-z0-9]/i.test(text)) turn.text += ' ';
     turn.text += text;
     if (u.marked) turn.marked = true;
   }
   const q = S.liveSearch.trim().toLowerCase();
-  return q ? turns.filter(u => u.text.toLowerCase().includes(q) || String(u.speaker).toLowerCase().includes(q)) : turns;
+  return q ? turns.filter((u) => u.text.toLowerCase().includes(q) || String(u.speaker).toLowerCase().includes(q)) : turns;
 }
 
 function renderTranscript(st) {
@@ -415,276 +752,318 @@ function renderTranscript(st) {
   (st.speakers || []).forEach((s) => { spkByLabel[s.label] = s; });
   const spkSig = (st.speakers || []).map((s) => `${s.label}:${s.name}:${s.role}:${s.color}`).join('|');
   const markSig = S.utts.filter((u) => u.marked).length;
-  const renderKey = `${st.id}|${S.utts.length}|${markSig}|${spkSig}|${S.liveSearch}|${S.onlyMarked}|${st.realtime_ready}`;
+  const key = `${st.id}|${S.utts.length}|${markSig}|${spkSig}|${S.liveSearch}|${S.onlyMarked}|${st.realtime_ready}`;
   let follow = false;
-  if (renderKey !== S._uttRenderKey) {
-    S._uttRenderKey = renderKey;
-    follow = body.scrollHeight - body.scrollTop - body.clientHeight <= 2;
-    const previousTop = body.scrollTop;
-    body.innerHTML = liveSpeakerTurns().map((u) => {
-      const sp = spkByLabel[u.speaker] || { name: u.speaker, initials: String(u.speaker).slice(0, 1), color: '#6366f1' };
-      return `<article class="utt live-turn" style="--speaker-color:${esc(sp.color)}">
-        <div class="speaker-avatar" aria-hidden="true">${esc(sp.initials)}</div>
-        <div class="turn-content"><header>
-          <strong>${esc(sp.name)}</strong>
-          ${sp.role ? `<span class="turn-role">${esc(sp.role)}</span>` : ''}
-          ${u.marked ? '<span class="mark-flag">重点</span>' : ''}
-          <time>${clockOf(u.t, S.base)}</time>
-        </header><div class="utt-text">${esc(u.text)}</div></div>
-      </article>`;
-    }).join('') || `<div class="empty-hint">${st.realtime_ready ? '正在聆听…' : '识别模型加载中…'}</div>`;
-    if (!follow) body.scrollTop = previousTop;
+  if (key !== S._uttRenderKey) {
+    S._uttRenderKey = key;
+    follow = body.scrollHeight - body.scrollTop - body.clientHeight <= 40;
+    const prevTop = body.scrollTop;
+    const turns = liveSpeakerTurns();
+    body.innerHTML = turns.map((u) => {
+      const sp = spkByLabel[u.speaker] || { name: u.speaker, color: avatarColor(u.speaker) };
+      const role = sp.role === '主持人' ? 'Host' : sp.role;
+      return `<article class="turn ${u.marked ? 'marked' : ''}">
+        ${avatar(sp.name, sp.color)}
+        <div><header><strong>${esc(speakerLabel(sp.name))}</strong>${role ? `<span class="role">${esc(role)}</span>` : ''}
+          ${u.marked ? `<span class="mark-flag">${ICON.flag.replace('<svg', '<svg style="width:10px;height:10px"')}Highlight</span>` : ''}
+          <time>${clockOf(u.t, S.base)}</time></header>
+        <div class="utt-text">${esc(u.text)}</div></div></article>`;
+    }).join('') || (S.liveSearch || S.onlyMarked
+      ? emptyState('search', 'Nothing matches', S.onlyMarked ? 'No highlights yet. Use “Highlight” to flag key moments.' : 'Try a different search term.')
+      : emptyState('wave', st.realtime_ready ? 'Listening…' : 'Loading speech model…',
+        st.realtime_ready ? 'The transcript appears here as people speak.' : 'This takes a few seconds on the first run.'));
+    if (!follow) body.scrollTop = prevTop;
   }
 
-  // 底部实时字幕条
-  const subBar = $('#subtitleBar');
-  if (subBar) {
-    const last = S.utts[S.utts.length - 1];
-    if (last && S.subtitle !== false) {
-      const sp = spkByLabel[last.speaker] || { name: last.speaker, color: '#93c5fd' };
-      subBar.classList.remove('hidden');
-      subBar.innerHTML = `<span class="sub-spk" style="color:${esc(sp.color)}">${esc(sp.name)}</span><span class="sub-txt">${esc(last.text)}</span>`;
-    } else {
-      subBar.classList.add('hidden');
-    }
-  }
-
+  const bar = $('#subtitleBar');
+  const last = S.utts[S.utts.length - 1];
+  if (last && S.subtitle !== false) {
+    const sp = spkByLabel[last.speaker] || { name: last.speaker, color: '#a5b4fc' };
+    bar.classList.remove('hidden');
+    bar.innerHTML = `<span class="sub-spk" style="color:${esc(sp.color)}">${esc(speakerLabel(sp.name))}</span><span class="sub-txt">${esc(last.text)}</span>`;
+  } else bar.classList.add('hidden');
   if (follow) body.scrollTop = body.scrollHeight;
+}
 
-  // AI 总结（实时）
-  const ins = st.insights || { points: [], actions: [], issues: [] };
-  $('#aiLiveBody').innerHTML = `
-    <div class="insight-item"><b>会议要点</b>${ins.points.length
-      ? '<ul>' + ins.points.map((p) => `<li>${esc(p)}</li>`).join('') + '</ul>'
-      : '<small>会议进行几分钟后会自动出现</small>'}</div>
-    <div class="insight-item"><b>待办</b>${ins.actions.length
-      ? '<ul>' + ins.actions.map((a) => `<li>${esc(a.task)} <small>（${esc(a.owner)} · ${esc(a.due)}）</small></li>`).join('') + '</ul>'
-      : '<small>暂无</small>'}</div>
-    <div class="insight-item"><b>问题与风险</b>${ins.issues.length
-      ? '<ul>' + ins.issues.map((p) => `<li>${esc(p)}</li>`).join('') + '</ul>'
-      : '<small>暂无</small>'}</div>`;
+function renderHighlights(st) {
+  const ins = st.insights || {};
+  const points = ins.points || [], actions = ins.actions || [], issues = ins.issues || [];
+  const html = `
+    <div class="hl-section"><h4>${ICON.spark} Key points</h4>${points.length
+      ? points.map((p) => `<div class="hl-item"><span>${esc(p)}</span></div>`).join('')
+      : '<div class="hl-empty">Key points appear a few minutes into the meeting.</div>'}</div>
+    <div class="hl-section"><h4>${ICON.task} Action items</h4>${actions.length
+      ? actions.map((a) => `<div class="hl-item action"><span>${esc(a.task)}<small>${esc([a.owner, a.due].filter((x) => x && x !== '—').join(' · ') || 'Unassigned')}</small></span></div>`).join('')
+      : '<div class="hl-empty">No action items detected yet.</div>'}</div>
+    <div class="hl-section"><h4>${ICON.warn} Risks &amp; open questions</h4>${issues.length
+      ? issues.map((p) => `<div class="hl-item risk"><span>${esc(p)}</span></div>`).join('')
+      : '<div class="hl-empty">No risks raised yet.</div>'}</div>`;
+  const box = $('#aiLiveBody');
+  if (box._rendered !== html) { box.innerHTML = html; box._rendered = html; }
 }
 
 function renderReview(st) {
   const review = st.review || {};
   const field = $('#reviewScope');
   const topic = review.topic || '';
-  $('#reviewTopicLabel').textContent = !topic && st.insights?.detected_topic
-    ? '自动识别 · ' + st.insights.detected_topic : 'Topic';
-  showRelatedFollowups(st, topic);
+  const detected = !topic && st.insights && st.insights.detected_topic;
+  $('#reviewTopicLabel').textContent = topic ? '· ' + topic : detected ? '· detected: ' + st.insights.detected_topic : '';
+  if (typeof showRelatedFollowups === 'function') showRelatedFollowups(st, topic);
   if (field.dataset.session !== st.id || field.dataset.applied !== topic) {
-    field.value = topic;
-    field.dataset.session = st.id;
-    field.dataset.applied = topic;
+    field.value = topic; field.dataset.session = st.id; field.dataset.applied = topic;
   }
-  const waiting = !S.utts.length ? '等待第一段转写。' : '暂无需要追问的问题。';
-  const status = !st.review ? '请重启应用以加载评审助手。' :
-    !review.configured ? '请在「设置 → AI 模型」配置对话模型。' :
-    st.id === 'idle' ? '开始转写后，根据讨论内容生成追问。' : review.error || (st.insights_running ? '正在根据会议发言生成追问…' :
-    review.auto ? '随最新发言更新' : '自动更新已关闭，可点击刷新。');
+  const waiting = !S.utts.length ? 'Waiting for the first transcript segment.' : 'No follow-up questions right now.';
+  const status = !st.review ? 'Restart the app to load the copilot.'
+    : !review.configured ? 'Connect an AI model in Settings → AI model to enable the copilot.'
+    : review.error || (st.insights_running ? 'Thinking about what to ask next…'
+      : review.auto ? 'Suggestions refresh as the conversation evolves.' : 'Auto-refresh is off — use Refresh to update.');
   $('#reviewStatus').textContent = status;
   $('#btnReviewRefresh').disabled = !review.configured || !S.utts.length || st.insights_running;
   const ins = st.insights || {};
   for (const [id, questions, empty] of [
     ['#reviewGeneral', ins.general_questions, waiting],
-    ['#reviewScoped', ins.topic_questions, topic ? waiting : '有明确议题时自动追问，也可指定主题。'],
+    ['#reviewScoped', ins.topic_questions, topic ? waiting : 'Questions appear when a clear topic emerges — or set one above.'],
   ]) {
     const box = $(id);
-    const html = questions?.length ? '<ol>' + questions.map(q => `<li>${esc(q)}</li>`).join('') + '</ol>'
+    const html = questions && questions.length
+      ? '<ol>' + questions.map((q) => `<li><span>${esc(q)}</span></li>`).join('') + '</ol>'
       : `<p>${esc(empty)}</p>`;
     if (box._rendered !== html) { box.innerHTML = html; box._rendered = html; }
   }
 }
 
-function renderTalkTime(st) {
-  const sp = (st.speakers || []).slice().sort((a, b) => b.seconds - a.seconds);
-  $('#talkBar').innerHTML = sp.map((s) =>
-    `<i style="width:${s.percent}%;background:${esc(s.color)}" title="${esc(s.name)} ${s.percent}%"></i>`).join('');
-  $('#talkList').innerHTML = sp.map((s) =>
-    `<div class="talk-row"><span class="dot" style="background:${esc(s.color)}"></span>
-      <span>${esc(s.name)}</span><span class="pct">${s.percent}%</span>
-      <span class="sec">${ms(s.seconds)}</span></div>`).join('');
-}
-
 function renderDone(st) {
-  $('#doneTitle').textContent = '会议已结束';
   const p = st.post || {};
+  const steps = ['Saving the recording', 'Refining the transcript', 'Identifying speakers', 'Generating meeting notes'];
+  const prog = String(p.progress || '').toLowerCase();
+  let idx = 1;
+  if (/sav/.test(prog)) idx = 0;
+  else if (/speaker|diariz/.test(prog)) idx = 2;
+  else if (/note|summar|minutes/.test(prog)) idx = 3;
+  if (p.done) idx = steps.length;
+  $('#doneSteps').innerHTML = steps.map((s, i) => `
+    <li class="${i < idx ? 'done' : i === idx ? 'cur' : ''}"><span class="st-ico">${i < idx ? ICON.check : ''}</span>${esc(s)}</li>`).join('');
+  const icon = $('#doneIcon');
   if (p.running) {
-    $('#doneMsg').textContent = p.progress || '正在处理…';
-    $('#doneProgress').style.width = '60%';
-  } else if (p.error) {
-    $('#doneMsg').textContent = '处理完成，但有问题：' + p.error;
-    $('#doneProgress').style.width = '100%';
+    $('#doneTitle').textContent = 'Processing your meeting';
+    $('#doneMsg').textContent = p.progress || 'Working…';
+    $('#doneProgress').style.width = Math.min(92, 18 + idx * 24) + '%';
+    icon.className = 'done-icon spin';
+    icon.innerHTML = ICON.refresh;
   } else {
-    $('#doneMsg').textContent = '文字稿和会议纪要已生成。';
     $('#doneProgress').style.width = '100%';
+    icon.className = 'done-icon ok';
+    icon.innerHTML = ICON.check;
+    $('#doneTitle').textContent = p.error ? 'Finished with warnings' : 'Your notes are ready';
+    $('#doneMsg').textContent = p.error ? p.error : 'Transcript and meeting notes have been generated.';
+    if (p.done && p.warning) $('#doneMsg').textContent += ' ' + p.warning;
   }
   $('#btnViewNotes').disabled = !p.done;
-  if (p.done && p.warning) $('#doneMsg').textContent += ' ' + p.warning;
 }
 
-// ---------------------------------------------------------------- 说话人管理
+// ---- live speaker management
 function openSpeakerModal() {
   const st = S.live;
   if (!st) return;
   const rows = st.speakers.map((s) => `
     <div class="spk-edit-row" data-label="${esc(s.label)}">
-      <div class="avatar" style="background:${esc(s.color)}">${esc(s.initials)}</div>
-      <input type="text" value="${esc(s.name)}" class="spk-name-input" />
-      <select class="spk-merge">
-        <option value="">合并到…</option>
-        ${st.speakers.filter((x) => x.label !== s.label)
-          .map((x) => `<option value="${esc(x.label)}">${esc(x.name)}</option>`).join('')}
+      ${avatar(s.name, s.color)}
+      <input type="text" value="${esc(speakerLabel(s.name))}" class="spk-name-input" />
+      <select class="spk-merge"><option value="">Merge into…</option>
+        ${st.speakers.filter((x) => x.label !== s.label).map((x) => `<option value="${esc(x.label)}">${esc(x.name)}</option>`).join('')}
       </select>
-      <span class="muted">${ms(s.seconds)}</span>
+      <span class="muted sm mono">${ms(s.seconds)}</span>
     </div>`).join('');
-  openModal(`<h3>说话人管理</h3>
-    <p class="muted">改名会同步到实时转写和最终纪要；同一个人被拆成两个时用"合并到"。</p>
-    ${rows || '<div class="empty-hint">还没有识别到说话人</div>'}
-    <div class="modal-foot"><button class="btn primary" id="mOk">完成</button></div>`);
+  openModal(`<h3>Manage speakers</h3>
+    <p class="modal-sub">Renaming updates the live transcript and the final notes. If one person was split into two speakers, merge them.</p>
+    ${rows || emptyState('users', 'No speakers yet', '')}
+    <div class="modal-foot"><button class="btn secondary" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>`);
+  $('#mCancel').onclick = closeModal;
   $('#mOk').onclick = async () => {
     for (const row of $$('.spk-edit-row')) {
       const label = row.dataset.label;
       const name = $('.spk-name-input', row).value.trim();
       const merge = $('.spk-merge', row).value;
       const orig = st.speakers.find((x) => x.label === label);
-      if (name && orig && name !== orig.name) {
-        await api('/api/session/speaker/rename', { label, name }).catch((e) => toast(e.message, true));
-      }
-      if (merge) {
-        await api('/api/session/speaker/merge', { src: label, dst: merge }).catch((e) => toast(e.message, true));
-      }
+      if (name && orig && name !== orig.name && name !== speakerLabel(orig.name)) await api('/api/session/speaker/rename', { label, name }).catch((e) => toast(e.message, true));
+      if (merge) await api('/api/session/speaker/merge', { src: label, dst: merge }).catch((e) => toast(e.message, true));
     }
-    closeModal();
-    pollState();
-    toast('已保存');
+    closeModal(); pollState(); toast('Speakers updated');
   };
 }
 
-// ---------------------------------------------------------------- 会议纪要
-async function loadNotes(id) {
-  if (id) S.notesId = id;
+// =====================================================================
+// Meetings (history list)
+// =====================================================================
+async function refreshSessions() {
   try {
     const list = await api('/api/sessions');
     S.sessions = list.sessions;
-  } catch (e) { /* 保留已有列表 */ }
-  if (!S.notesId || !S.sessions.some((s) => s.id === S.notesId)) {
-    if (S.live && S.live.id && S.sessions.some((s) => s.id === S.live.id)) S.notesId = S.live.id;
-    else if (S.sessions.length) S.notesId = S.sessions[0].id;
-    else S.notesId = null;
-  }
-  const switcher = $('#notesSessionSel');
-  if (switcher) {
-    if (S.sessions.length) {
-      switcher.classList.remove('hidden');
-      switcher.innerHTML = S.sessions.map((s) =>
-        `<option value="${esc(s.id)}" ${s.id === S.notesId ? 'selected' : ''}>${esc(s.title)}（${esc(s.started_at.slice(5, 16))}）</option>`).join('');
-    } else {
-      switcher.classList.add('hidden');
+    renderRecent();
+    if (S.view === 'live') { renderHomeStats(); renderHomeRecent(); }
+  } catch (e) { /* ignore */ }
+}
+
+async function loadHistory() {
+  try {
+    const [res, tr] = await Promise.all([
+      api('/api/sessions?q=' + encodeURIComponent(S.histQuery) + '&sort=' + S.histSort),
+      api('/api/trash').catch(() => ({ items: [] })),
+    ]);
+    if (!S.histQuery) S.sessions = res.sessions;
+    S.trashCount = (tr.items || []).length;
+    $('#trashBadge').textContent = S.trashCount || '';
+    renderHistoryList(res.sessions);
+    renderRecent();
+  } catch (e) { toast(e.message, true); }
+}
+
+function renderHistoryList(list) {
+  const total = list.length;
+  $('#histCount').textContent = S.histQuery
+    ? `${total} meeting${total === 1 ? '' : 's'} match “${S.histQuery}”`
+    : `${total} meeting${total === 1 ? '' : 's'} · recorded and imported`;
+  let html = '', group = null;
+  for (const s of list) {
+    if (S.histSort === 'recent') {
+      const g = dayGroup(s.started_at);
+      if (g !== group) { group = g; html += `<div class="mt-group">${esc(g)}</div>`; }
     }
+    const badges = [];
+    if (s.has_summary) badges.push('<span class="badge ok"><span class="bdot"></span>Notes ready</span>');
+    else if (s.has_transcript) badges.push('<span class="badge">Transcript</span>');
+    if (!s.has_transcript) badges.push('<span class="badge warn">No transcript</span>');
+    if (s.attachment_count) badges.push(`<span class="badge">${ICON.paperclip.replace('<svg', '<svg style="width:11px;height:11px"')}${s.attachment_count}</span>`);
+    html += `<button class="mt-row" data-id="${esc(s.id)}" type="button">
+      <span class="mt-title"><span class="ri-ico">${s.source === 'Imported' ? ICON.upload : ICON.wave}</span>
+        <span style="min-width:0"><b>${esc(displayTitle(s.title))}</b><small>${esc(s.preview || (s.tags || []).map(tagLabel).join(' · ') || '—')}</small></span></span>
+      <span class="mt-cell hide-sm">${esc(fmtDate(s.started_at))}<small>${esc(fmtTime(s.started_at))}</small></span>
+      <span class="mt-cell hide-sm">${esc(fmtDur(s.duration))}</span>
+      <span class="mt-cell hide-sm">${s.speakers && s.speakers.length ? avatarStack(s.speakers) : '<span class="muted">—</span>'}</span>
+      <span class="mt-status">${badges.join('')}</span>
+      <span class="chev">${ICON.chev}</span>
+    </button>`;
   }
+  $('#histList').innerHTML = html || (S.histQuery
+    ? emptyState('search', 'No matching meetings', 'Try another keyword, speaker name or title.')
+    : emptyState('cal', 'No meetings yet', 'Record a meeting from Home, or import an existing audio file.',
+      '<button class="btn primary sm" id="emptyImport">Import audio</button>'));
+  $$('#histList .mt-row').forEach((el) => (el.onclick = () => openMeeting(el.dataset.id)));
+  const ei = $('#emptyImport');
+  if (ei) ei.onclick = openImportModal;
+}
+
+// =====================================================================
+// Meeting detail
+// =====================================================================
+async function loadNotes(id) {
+  if (id) S.notesId = id;
+  if (!S.sessions.length) await refreshSessions();
+  if (!S.notesId) S.notesId = S.sessions[0] && S.sessions[0].id;
   if (!S.notesId) {
-    $('#notesWrap').innerHTML = '<div class="card" style="padding:40px"><div class="empty-hint">还没有会议记录，可以开始一场会议，或在“会议记录”导入音频</div></div>';
+    $('#notesWrap').innerHTML = `<div class="card">${emptyState('cal', 'No meetings yet', 'Start a meeting or import audio to see notes here.')}</div>`;
+    renderChrome();
     return;
   }
+  const wanted = S.notesId;
+  if (!S.notesDetail || S.notesDetail.id !== wanted) {
+    $('#notesWrap').innerHTML = '<div class="skeleton" style="height:80px"></div><div class="skeleton" style="height:360px"></div>';
+  }
   try {
-    const res = await api('/api/sessions/' + encodeURIComponent(S.notesId));
+    const res = await api('/api/sessions/' + encodeURIComponent(wanted));
     if (S.notesId !== res.session.id) return;
-    S.selId = S.notesId;
     S.notesDetail = res.session;
     renderNotes();
+    renderChrome();
+    renderRecent();
+    const job = res.session.job;
+    if (job && job.running) watchJob(res.session.id);
   } catch (e) {
-    $('#notesWrap').innerHTML = `<div class="card" style="padding:40px"><div class="empty-hint">${esc(e.message)}</div></div>`;
+    $('#notesWrap').innerHTML = `<div class="card">${emptyState('warn', 'Couldn’t open this meeting', e.message)}</div>`;
   }
 }
 
-function structHtml(s) {
-  if (!s) return '<div class="empty-hint">这个会议还没有生成纪要。点右上角"重新生成"。</div>';
+function speakerColorMap(d) {
+  const map = {};
+  (d.speakers || []).forEach((s) => { map[s.name] = s.color; });
+  return map;
+}
+
+function summaryHtml(d) {
+  const s = d.summary;
+  if (!s) {
+    const running = d.job && d.job.running;
+    return `<section class="card">${emptyState('spark', running ? 'Generating notes…' : 'No notes yet',
+      running ? (d.job.progress || 'This usually takes 10–60 seconds.')
+        : S.llm.enabled ? 'Generate structured notes — overview, topics, action items, decisions and risks.'
+          : 'Connect an AI model in Settings to generate notes from the transcript.',
+      running ? '' : S.llm.enabled
+        ? `<button class="btn primary sm" id="emptyRegen">${ICON.spark} Generate notes</button>`
+        : '<a class="btn primary sm" href="#settings">Connect an AI model</a>')}</section>`;
+  }
   const topics = (s.topics || []).map((t, i) => `
-    <div class="topic-row"><div class="topic-no">${i + 1}</div>
-      <div class="topic-content"><div class="topic-title">${esc(t.title)}</div>
-      <div class="topic-detail">${esc(t.detail)}</div></div></div>`).join('');
-  const actions = (s.actions || []).length ? `
-    <table class="actions"><thead><tr><th style="width:46px">#</th><th>任务</th><th style="width:150px">负责人</th>
-      <th style="width:140px">截止时间</th><th style="width:92px">状态</th></tr></thead><tbody>
-      ${s.actions.map((a, i) => `<tr><td>${i + 1}</td><td>${esc(a.task)}</td>
-        <td><span class="owner"><span class="avatar sm" style="background:${avatarGrad(a.owner)}">${esc(initials(a.owner))}</span>${esc(a.owner)}</span></td>
-        <td>${esc(a.due)}</td>
-        <td><span class="badge ${a.status === '已完成' ? 'green' : (a.status === '未开始' ? 'gray' : '')}">${esc(a.status)}</span></td>
-      </tr>`).join('')}</tbody></table>` : '<div class="muted">（没有识别到待办）</div>';
-  const decisions = (s.decisions || []).length ? '<ul>' + s.decisions.map((d) => `<li>${esc(d)}</li>`).join('') + '</ul>' : '<div class="muted">（无）</div>';
-  const risks = (s.risks || []).length ? '<ul>' + s.risks.map((d) => `<li>${esc(d)}</li>`).join('') + '</ul>' : '<div class="muted">（无）</div>';
+    <div class="topic"><div class="topic-no">${i + 1}</div>
+      <div><div class="topic-title">${esc(t.title)}</div><div class="topic-detail">${esc(t.detail)}</div></div></div>`).join('');
+  const actions = (s.actions || []).length ? `<div class="table-wrap"><table class="data"><thead><tr>
+      <th class="num">#</th><th>Task</th><th style="width:170px">Owner</th><th style="width:130px">Due</th><th style="width:120px">Status</th></tr></thead><tbody>
+      ${s.actions.map((a, i) => `<tr><td class="num">${i + 1}</td><td>${esc(a.task)}</td>
+        <td><span class="owner-cell">${a.owner && a.owner !== '—' ? avatar(a.owner, null, 'sm') : ''}<span>${esc(a.owner && a.owner !== '—' ? a.owner : 'Unassigned')}</span></span></td>
+        <td class="muted">${esc(a.due && a.due !== '—' ? a.due : '—')}</td>
+        <td><span class="badge ${statusTone(a.status)}">${esc(statusLabel(a.status))}</span></td></tr>`).join('')}
+      </tbody></table></div>` : '<div class="hl-empty">No action items were identified.</div>';
+  const bullets = (arr, empty) => (arr || []).length
+    ? '<ul class="bullets">' + arr.map((x) => `<li><span>${esc(x)}</span></li>`).join('') + '</ul>'
+    : `<div class="hl-empty">${empty}</div>`;
+  const participants = (s.participants || []).filter((p) => (p.points || []).length);
   return `
-    <div class="card"><div class="notes-body"><div class="card-inner">
-      <h4 class="sec-title">${ICON.spark} 会议概述</h4>
-      <div class="overview-box">${esc(s.overview || '（无）')}</div>
-    </div></div></div>
-    <div class="card"><div class="notes-body"><div class="card-inner">
-      <h4 class="sec-title">${ICON.list} 核心议题</h4>${topics || '<div class="muted">（无）</div>'}
-    </div></div></div>
-    <div class="card"><div class="notes-body"><div class="card-inner">
-      <h4 class="sec-title">${ICON.task} 待办事项（${(s.actions || []).length}）</h4>${actions}
-    </div></div></div>
+    <section class="card section-card">
+      <div class="sec-title">${ICON.spark} Overview</div>
+      <div class="overview">${esc(s.overview || 'No overview.')}</div>
+    </section>
+    <section class="card section-card">
+      <div class="sec-title">${ICON.list} Key topics <span class="count">${(s.topics || []).length}</span></div>
+      ${topics || '<div class="hl-empty">No topics.</div>'}
+    </section>
+    <section class="card section-card">
+      <div class="sec-title">${ICON.task} Action items <span class="count">${(s.actions || []).length}</span>
+        <span class="spacer"></span>${(s.actions || []).length ? `<button class="btn ghost xs" id="btnCopyCsv">${ICON.copy} Copy as CSV</button>` : ''}</div>
+      ${actions}
+    </section>
     <div class="two-col">
-      <div class="box-green"><h4 class="sec-title">${ICON.check} 会议决议</h4>${decisions}</div>
-      <div class="box-amber"><h4 class="sec-title">${ICON.warn} 风险 / 问题</h4>${risks}</div>
-    </div>`;
+      <section class="list-card ok"><div class="sec-title">${ICON.checkCircle} Decisions</div>${bullets(s.decisions, 'No decisions recorded.')}</section>
+      <section class="list-card warn"><div class="sec-title">${ICON.warn} Risks &amp; open issues</div>${bullets(s.risks, 'No risks recorded.')}</section>
+    </div>
+    ${participants.length ? `<section class="card section-card">
+      <div class="sec-title">${ICON.users} Participant highlights</div>
+      ${participants.map((p) => `<div class="participant">${avatar(p.name, speakerColorMap(d)[p.name], 'lg')}
+        <div><b>${esc(speakerLabel(p.name))}</b><span class="role">${esc(p.role === '主持人' ? 'Host' : p.role === '参会人' ? 'Participant' : p.role || '')}</span>
+        ${bullets(p.points, '')}</div></div>`).join('')}
+    </section>` : ''}
+    ${s.generated_at ? `<div class="muted sm" style="text-align:right">Generated ${esc(fmtDateTime(s.generated_at))}</div>` : ''}`;
 }
 
-const AV_COLORS = ['#6366f1', '#f43f5e', '#06b6d4', '#10b981', '#a855f7', '#f59e0b', '#3b82f6', '#14b8a6'];
-const AV_GRADS = [
-  'linear-gradient(135deg,#6366f1,#8b5cf6)',
-  'linear-gradient(135deg,#f43f5e,#fb923c)',
-  'linear-gradient(135deg,#06b6d4,#3b82f6)',
-  'linear-gradient(135deg,#10b981,#14b8a6)',
-  'linear-gradient(135deg,#ec4899,#a855f7)',
-  'linear-gradient(135deg,#f59e0b,#f97316)',
-  'linear-gradient(135deg,#3b82f6,#6366f1)',
-  'linear-gradient(135deg,#14b8a6,#0ea5e9)',
-];
-function avatarColor(name) {
-  let h = 0;
-  for (const ch of String(name || '')) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-  return AV_COLORS[h % AV_COLORS.length];
-}
-function avatarGrad(name) {
-  let h = 0;
-  for (const ch of String(name || '')) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-  return AV_GRADS[h % AV_GRADS.length];
-}
-function initials(name) {
-  const n = String(name || '').trim();
-  if (!n || n === '—') return '—';
-  const parts = n.replace(/_/g, ' ').split(/\s+/);
-  if (parts.length >= 2 && parts.slice(0, 2).every((p) => /^[A-Za-z]+$/.test(p))) {
-    return (parts[0][0] + parts[1][0]).toUpperCase();
-  }
-  return /^[A-Za-z]/.test(n) ? n.slice(0, 2).toUpperCase() : n.slice(0, 1);
-}
-
-function transcriptHtml(utts, q, clickable) {
+function transcriptHtml(utts, q, clickable, colors) {
   const kw = (q || '').trim().toLowerCase();
   const list = kw ? utts.filter((u) => u.text.toLowerCase().includes(kw) || String(u.speaker).toLowerCase().includes(kw)) : utts;
-  if (!list.length) return '<div class="empty-hint">没有匹配的转写内容</div>';
+  if (!list.length) return kw ? emptyState('search', 'No matches', 'Try a different word or phrase.')
+    : emptyState('doc', 'No transcript', 'This meeting has no transcript yet. Use “Re-transcribe” from the menu.');
+  const re = kw ? new RegExp(kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
   return list.map((u) => {
-    const hl = kw ? esc(u.text).replace(new RegExp(kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
-      (m) => `<mark style="background:#fde68a">${m}</mark>`) : esc(u.text);
-    return `<div class="utt ${clickable ? 'clickable' : ''}" data-start="${Number(u.start || 0)}"><div class="utt-time" title="${clickable ? '点击跳转到此处播放' : ''}">${hms(u.start)}</div>
-      <div class="utt-main"><div class="utt-head">
-        <div class="avatar sm" style="background:${avatarGrad(u.speaker)}">${esc(initials(u.speaker))}</div>
-        <span class="utt-name">${esc(u.speaker)}</span></div>
-        <div class="utt-text">${hl}</div></div></div>`;
+    const name = speakerLabel(u.speaker);
+    const text = re ? esc(u.text).replace(re, (m) => `<mark>${m}</mark>`) : esc(u.text);
+    return `<div class="tx-row ${clickable ? 'clickable' : ''}" data-start="${Number(u.start || 0)}" ${clickable ? 'title="Play from here"' : ''}>
+      <div class="tx-time">${hms(u.start)}</div>${avatar(name, (colors || {})[u.speaker])}
+      <div><div class="tx-name">${esc(name)}</div><div class="tx-text">${text}</div></div></div>`;
   }).join('');
 }
 
 function bindTranscriptSeek(containerSel, audioSel) {
-  $$(containerSel + ' .utt.clickable').forEach((row) => {
+  $$(containerSel + ' .tx-row.clickable').forEach((row) => {
     row.onclick = () => {
       if (window.getSelection && String(window.getSelection()).trim()) return;
       const audio = $(audioSel);
       if (!audio) return;
-      const t = Number(row.dataset.start || 0);
-      audio.currentTime = t;
+      audio.currentTime = Number(row.dataset.start || 0);
       audio.play().catch(() => {});
     };
   });
@@ -692,316 +1071,392 @@ function bindTranscriptSeek(containerSel, audioSel) {
 
 function slidesHtml(d) {
   const s = d.summary;
-  if (!s) return '<div class="empty-hint">还没有纪要，无法生成幻灯片</div>';
+  if (!s) return `<section class="card">${emptyState('ppt', 'No slides yet', 'Slides are built from the meeting notes. Generate notes first.')}</section>`;
   const slides = [
-    { t: d.title, sub: `${d.started_at} · ${Math.round(d.duration / 60)} 分钟 · ${d.speaker_count} 人`, body: s.overview },
-    ...(s.topics || []).slice(0, 6).map((t, i) => ({ t: `议题 ${i + 1}：${t.title}`, body: t.detail })),
-    { t: '行动项', body: (s.actions || []).map((a) => `• ${a.task}（${a.owner} · ${a.due}）`).join('\n') || '（无）' },
-    { t: '决议与风险', body: [...(s.decisions || []).map((x) => '✓ ' + x), ...(s.risks || []).map((x) => '! ' + x)].join('\n') || '（无）' },
+    { t: displayTitle(d.title), sub: `${fmtDate(d.started_at)} · ${fmtDur(d.duration)} · ${d.speaker_count} speaker${d.speaker_count === 1 ? '' : 's'}`, body: s.overview },
+    ...(s.topics || []).slice(0, 6).map((t, i) => ({ t: `Topic ${i + 1}: ${t.title}`, body: t.detail })),
+    { t: 'Action items', body: (s.actions || []).map((a) => `• ${a.task} (${a.owner} · ${a.due})`).join('\n') || 'None' },
+    { t: 'Decisions & risks', body: [...(s.decisions || []).map((x) => '✓ ' + x), ...(s.risks || []).map((x) => '! ' + x)].join('\n') || 'None' },
   ];
-  return `<div style="display:flex;justify-content:flex-end;margin-bottom:12px">
-    <button class="btn outline sm" id="btnExportSlides">${ICON.down} 导出可演示 HTML 幻灯片</button></div>
-    <div class="slides">${slides.map((sl, i) => `
-    <div class="mini-card" style="margin-bottom:12px;background:linear-gradient(135deg,#f6f9ff,#eef3ff)">
-      <div class="muted" style="font-size:12px">第 ${i + 1} / ${slides.length} 页</div>
-      <h3 style="margin:6px 0 10px">${esc(sl.t)}</h3>
-      ${sl.sub ? `<div class="muted" style="margin-bottom:8px">${esc(sl.sub)}</div>` : ''}
-      <div style="white-space:pre-wrap;line-height:1.8">${esc(sl.body || '')}</div>
-    </div>`).join('')}</div>`;
+  return `<section class="card section-card">
+    <div class="sec-title">${ICON.ppt} Summary slides <span class="count">${slides.length}</span><span class="spacer"></span>
+      <button class="btn secondary sm" id="btnExportSlides">${ICON.down} Export as HTML</button></div>
+    ${slides.map((sl, i) => `<div class="slide-card"><div class="slide-no">Slide ${i + 1} of ${slides.length}</div>
+      <h3>${esc(sl.t)}</h3>${sl.sub ? `<div class="slide-sub">${esc(sl.sub)}</div>` : ''}
+      <div class="slide-body">${esc(sl.body || '')}</div></div>`).join('')}
+  </section>`;
+}
+
+function speakersTabHtml(d) {
+  const sp = d.speakers || [];
+  const parts = (d.summary && d.summary.participants) || [];
+  return `<section class="card section-card">
+    <div class="sec-title">${ICON.users} Talk time <span class="count">${sp.length}</span><span class="spacer"></span>
+      <button class="btn secondary sm" id="btnHistSpk">${ICON.edit} Rename or merge</button></div>
+    ${sp.length ? `<div class="talkbar" style="margin-bottom:14px">${sp.map((s) => `<i style="width:${s.percent}%;background:${esc(s.color)}"></i>`).join('')}</div>
+    <div class="speaker-list">${sp.map((s) => `<div class="speaker-row">${avatar(s.name, s.color)}
+      <div style="min-width:0"><div class="spk-name">${esc(speakerLabel(s.name))}</div><div class="spk-sub">${s.count} segment${s.count === 1 ? '' : 's'}</div></div>
+      <div class="spk-stat"><b>${s.percent}%</b>${ms(s.seconds)}</div></div>`).join('')}</div>`
+      : emptyState('users', 'No speakers', 'Speakers are identified once the meeting is transcribed.')}
+  </section>
+  ${parts.length ? `<section class="card section-card"><div class="sec-title">${ICON.chat} What each person said</div>
+    ${parts.map((p) => `<div class="participant">${avatar(p.name, speakerColorMap(d)[p.name], 'lg')}<div><b>${esc(speakerLabel(p.name))}</b>
+      <ul class="bullets" style="margin-top:6px">${(p.points || []).map((x) => `<li><span>${esc(x)}</span></li>`).join('')}</ul></div></div>`).join('')}
+  </section>` : ''}`;
+}
+
+function detailsTabHtml(d) {
+  return `<section class="card section-card">
+    <div class="sec-title">${ICON.info} Meeting details<span class="spacer"></span>
+      <button class="btn secondary sm" id="btnOpenDir">${ICON.folder} Open folder</button></div>
+    <dl class="kv">
+      <dt>Title</dt><dd>${esc(displayTitle(d.title))}</dd>
+      <dt>Started</dt><dd>${esc(fmtDateTime(d.started_at))}</dd>
+      <dt>Duration</dt><dd>${esc(fmtDur(d.duration))} (${ms(d.duration)})</dd>
+      <dt>Speakers</dt><dd>${esc((d.speakers || []).map((s) => speakerLabel(s.name)).join(', ') || '—')}</dd>
+      <dt>Segments</dt><dd>${d.utterance_count}</dd>
+      <dt>Language</dt><dd>${esc(langLabel(d.language))}</dd>
+      <dt>Source</dt><dd>${esc(SOURCE_LABEL[d.source] || d.source || '—')}</dd>
+      <dt>Devices</dt><dd>${esc((d.devices || []).join(', ') || '—')}</dd>
+      <dt>Tags</dt><dd>${esc((d.tags || []).map(tagLabel).join(', ') || '—')}</dd>
+      <dt>Location</dt><dd class="mono sm">${esc(d.dir)}</dd>
+    </dl></section>`;
 }
 
 function renderNotes() {
   const d = S.notesDetail;
   if (!d) return;
-  const sp = d.speakers || [];
-  const names = sp.map((s) => s.name).join('、') || '—';
   const hasAudio = !!(d.audio && d.audio.length);
-  const tabs = [['notes', '会议纪要'], ['text', '原文转写'], ['slides', '摘要幻灯片']];
+  const colors = speakerColorMap(d);
+  const tabs = [
+    ['summary', 'Summary'], ['transcript', 'Transcript', d.utterance_count], ['speakers', 'Speakers', d.speaker_count],
+    ['slides', 'Slides'], ['details', 'Details'],
+  ];
+  if (!tabs.some((t) => t[0] === S.notesTab)) S.notesTab = 'summary';
   let body = '';
-  if (S.notesTab === 'notes') body = structHtml(d.summary);
-  else if (S.notesTab === 'text') body = `<div class="card"><div class="notes-body"><div class="card-inner">
-      <div class="search-box" style="margin-bottom:10px">${ICON.doc}
-        <input id="notesSearch" placeholder="搜索转写内容…" value="${esc(S.notesSearch || '')}"/></div>
-      ${hasAudio ? '<div class="muted" style="font-size:12px;margin-bottom:8px">提示：点击任意发言行可跳转右侧录音播放位置</div>' : ''}
-      <div id="notesTranscript">${transcriptHtml(d.utterances || [], S.notesSearch, hasAudio)}</div></div></div></div>`;
-  else body = `<div class="card"><div class="notes-body"><div class="card-inner">${slidesHtml(d)}</div></div></div>`;
+  if (S.notesTab === 'summary') body = summaryHtml(d);
+  else if (S.notesTab === 'transcript') body = `<section class="card section-card">
+      <div class="toolbar" style="margin-bottom:10px">
+        <div class="search-field grow"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="notesSearch" placeholder="Search this transcript" value="${esc(S.notesSearch)}"/></div>
+        ${hasAudio ? '<span class="muted sm">Click any line to play from that moment</span>' : ''}
+      </div>
+      <div id="notesTranscript">${transcriptHtml(d.utterances || [], S.notesSearch, hasAudio, colors)}</div></section>`;
+  else if (S.notesTab === 'speakers') body = speakersTabHtml(d);
+  else if (S.notesTab === 'slides') body = slidesHtml(d);
+  else body = detailsTabHtml(d);
+
+  const job = d.job && d.job.running ? `<div class="callout info" style="margin:0">${ICON.refresh}<div><b>Processing…</b> ${esc(d.job.progress || '')}</div></div>` : '';
 
   $('#notesWrap').innerHTML = `
-    <div class="notes-main">
-      <div class="card notes-header">
-        <div class="notes-title-row">
-          <div>
-            <h3 class="notes-title"><span class="notes-title-ico">${ICON.doc}</span><span id="notesTitle">${esc(d.title)}</span></h3>
-            <div class="notes-meta">
-              <span class="meta-pill">${ICON.cal}${esc(d.started_at)}</span>
-              <span class="meta-pill">${ICON.clock}${ms(d.duration)}（${Math.round(d.duration / 60)} 分钟）</span>
-              <span class="meta-pill">${ICON.users}${d.speaker_count} 位发言人</span>
-              <span class="meta-pill">${ICON.lang}${esc(langLabel(d.language))}</span>
-            </div>
-          </div>
-          <div class="notes-tools">
-            <button class="btn ghost sm" id="btnNotesEdit">${ICON.edit} 编辑</button>
-            <button class="btn ghost sm" id="btnNotesRegen">${ICON.refresh} 重新生成</button>
-            <button class="btn ghost sm" id="btnNotesShare">${ICON.share} 复制纪要</button>
-            <button class="btn primary sm" id="btnNotesExport">${ICON.down} 导出</button>
-          </div>
-        </div>
-        <div class="tabs">
-          ${tabs.map(([k, n]) => `<button class="tab ${S.notesTab === k ? 'active' : ''}" data-ntab="${k}">${n}</button>`).join('')}
+    <div class="md-head">
+      <div style="min-width:0">
+        <div class="md-title-row"><h1>${esc(displayTitle(d.title))}</h1>${d.has_summary ? '<span class="badge ok"><span class="bdot"></span>Notes ready</span>' : ''}</div>
+        <div class="md-meta">
+          <span>${ICON.cal}${esc(fmtDateTime(d.started_at))}</span>
+          <span>${ICON.clock}${esc(fmtDur(d.duration))}</span>
+          <span>${ICON.users}${d.speaker_count} speaker${d.speaker_count === 1 ? '' : 's'}</span>
+          <span>${ICON.lang}${esc(langLabel(d.language))}</span>
+          ${d.source ? `<span>${ICON.wave}${esc(SOURCE_LABEL[d.source] || d.source)}</span>` : ''}
         </div>
       </div>
-      ${body}
+      <div class="md-actions">
+        <button class="btn secondary" id="btnNotesShare">${ICON.copy} Copy notes</button>
+        <button class="btn secondary" id="btnNotesExport">${ICON.down} Export ${ICON.chevDown}</button>
+        <button class="btn primary" id="btnAskMeeting">${ICON.chat} Ask AI</button>
+        <button class="icon-btn bordered" id="btnNotesMore" title="More actions">${ICON.more}</button>
+      </div>
     </div>
-    <div class="notes-side">
-      <div class="card side-card">
-        <h4 class="sec-title">${ICON.info} 会议信息</h4>
-        <dl class="kv">
-          <dt>${ICON.doc} 会议主题</dt><dd>${esc(d.title)}</dd>
-          <dt>${ICON.clock} 会议时间</dt><dd>${esc(d.started_at)}（${Math.round(d.duration / 60)} 分钟）</dd>
-          <dt>${ICON.users} 参会人（${d.speaker_count}）</dt><dd>${esc(names)}</dd>
-        </dl>
-      </div>
-      <div class="card side-card">
-        <h4 class="sec-title">${ICON.list} 相关资源</h4>
-        <div class="link-list">
-          <button class="link-item" data-act="audio"><span class="li-ico">${ICON.play}</span>会议录音（${(d.audio || []).length}）${ICON.chev}</button>
-          <button class="link-item" data-act="attach"><span class="li-ico">${ICON.doc}</span>附件（${(d.attachments || []).length}）${ICON.chev}</button>
-        </div>
-        ${hasAudio ? `<div class="audio-bar" style="margin-top:10px">
-          <select id="notesAudioSel">${d.audio.map((a) => `<option value="${esc(a.url)}">${esc(a.name)}</option>`).join('')}</select>
-          <audio id="notesAudio" controls src="${esc(d.audio[0].url)}"></audio></div>` : ''}
-      </div>
-      <div class="card side-card">
-        <h4 class="sec-title">${ICON.spark} AI 助手</h4>
-        <div class="link-list">
-          <button class="link-item" data-act="email"><span class="li-ico">${ICON.mail}</span>生成汇报邮件${ICON.chev}</button>
-          <button class="link-item" data-act="tasks"><span class="li-ico">${ICON.task}</span>复制待办清单（CSV）${ICON.chev}</button>
-          <button class="link-item" data-act="ask"><span class="li-ico">${ICON.chat}</span>问这次会议（基于会议内容）${ICON.chev}</button>
-        </div>
-      </div>
+    ${job}
+    <div class="tabs">${tabs.map(([k, n, c]) => `<button class="tab ${S.notesTab === k ? 'active' : ''}" data-ntab="${k}">${n}${c ? `<span class="tab-count">${c}</span>` : ''}</button>`).join('')}</div>
+    <div class="md-grid">
+      <div class="md-main">${body}</div>
+      <aside class="md-side">
+        <section class="card side-card">
+          <h4>${ICON.play} Recording</h4>
+          ${hasAudio ? `<div class="player">
+            ${d.audio.length > 1 ? `<select id="notesAudioSel" class="input sm">${d.audio.map((a) => `<option value="${esc(a.url)}">${esc(a.name)}</option>`).join('')}</select>` : `<div class="muted sm">${esc(d.audio[0].name)}</div>`}
+            <audio id="notesAudio" controls preload="metadata" src="${esc(d.audio[0].url)}"></audio></div>`
+            : '<div class="muted sm">No audio file for this meeting.</div>'}
+        </section>
+        <section class="card side-card">
+          <h4>${ICON.spark} AI actions</h4>
+          <div class="action-list">
+            <button class="action-row" data-act="email"><span class="ar-ico">${ICON.mail}</span><span>Draft recap email<small>Summary for stakeholders</small></span>${ICON.chev.replace('<svg', '<svg class="chev"')}</button>
+            <button class="action-row" data-act="ask"><span class="ar-ico">${ICON.chat}</span><span>Ask about this meeting<small>Answers cite the transcript</small></span>${ICON.chev.replace('<svg', '<svg class="chev"')}</button>
+            <button class="action-row" data-act="follow"><span class="ar-ico">${ICON.task}</span><span>Add action item<small>Track it across meetings</small></span>${ICON.chev.replace('<svg', '<svg class="chev"')}</button>
+            <button class="action-row" data-act="tasks"><span class="ar-ico">${ICON.copy}</span><span>Copy action items<small>CSV for your task tracker</small></span>${ICON.chev.replace('<svg', '<svg class="chev"')}</button>
+          </div>
+        </section>
+        <section class="card side-card">
+          <h4>${ICON.paperclip} Attachments <span class="muted">${(d.attachments || []).length}</span><span class="spacer"></span>
+            <button class="btn ghost xs" id="btnAttach">${ICON.plus} Add</button></h4>
+          <input type="file" id="attachFileInput" hidden />
+          <div>${(d.attachments || []).map((a) => `<div class="attach-row">
+            <a href="${esc(a.url)}" target="_blank">${esc(a.name)}</a>
+            <span class="inline" style="display:flex;align-items:center;gap:6px"><span class="muted sm">${formatBytes(a.size)}</span>
+            <button class="icon-btn a-rm" data-name="${esc(a.name)}" title="Remove">${ICON.trash}</button></span></div>`).join('')
+            || '<div class="muted sm">Attach slides, documents or images related to this meeting.</div>'}</div>
+        </section>
+      </aside>
     </div>`;
 
   $$('[data-ntab]').forEach((b) => (b.onclick = () => { S.notesTab = b.dataset.ntab; renderNotes(); }));
-  $('#btnNotesEdit').onclick = openEditSummary;
-  $('#btnNotesRegen').onclick = async () => {
-    try {
-      await api(`/api/sessions/${encodeURIComponent(d.id)}/regenerate`, {});
-      toast('正在重新生成纪要…');
-      pollJob(d.id, () => loadNotes(d.id));
-    } catch (e) { toast(e.message, true); }
-  };
   $('#btnNotesShare').onclick = async () => {
-    const text = d.summary_md || JSON.stringify(d.summary || {}, null, 2);
-    await copyText(text);
-    toast('纪要已复制到剪贴板');
+    await copyText(d.summary_md || JSON.stringify(d.summary || {}, null, 2));
+    toast('Notes copied to clipboard');
   };
-  $('#btnNotesExport').onclick = (ev) => openExportMenu(ev, d.id);
-  const expSl = $('#btnExportSlides');
-  if (expSl) expSl.onclick = () => window.open(`/api/sessions/${encodeURIComponent(d.id)}/export?format=slides`, '_blank');
+  $('#btnNotesExport').onclick = (e) => openMenu(e.currentTarget, [
+    { label: 'Meeting notes (Markdown)', icon: 'doc', onClick: () => exportAs(d.id, 'md') },
+    { label: 'Summary slides (HTML)', icon: 'ppt', onClick: () => exportAs(d.id, 'slides') },
+    { label: 'Transcript (plain text)', icon: 'list', onClick: () => exportAs(d.id, 'txt') },
+    { label: 'All data (JSON)', icon: 'hash', onClick: () => exportAs(d.id, 'json') },
+  ]);
+  $('#btnAskMeeting').onclick = () => openAskModal(d);
+  $('#btnNotesMore').onclick = (e) => openMenu(e.currentTarget, [
+    { label: 'Edit notes', icon: 'edit', onClick: openEditSummary, disabled: !d.summary },
+    { label: d.summary ? 'Regenerate notes' : 'Generate notes', icon: 'spark', onClick: () => regenerate(d) },
+    { label: 'Re-transcribe audio', icon: 'refresh', onClick: () => reprocess(d) },
+    { sep: true },
+    { label: 'Rename meeting', icon: 'edit', onClick: () => renameMeeting(d) },
+    { label: 'Rename or merge speakers', icon: 'users', onClick: () => openHistSpeakerModal(d) },
+    { label: 'Open in folder', icon: 'folder', onClick: () => openFolder(d) },
+    { sep: true },
+    { label: 'Move to trash', icon: 'trash', danger: true, onClick: () => deleteMeeting(d) },
+  ]);
+  const er = $('#emptyRegen'); if (er) er.onclick = () => regenerate(d);
+  const csv = $('#btnCopyCsv'); if (csv) csv.onclick = () => notesAction('tasks', d);
+  const sl = $('#btnExportSlides'); if (sl) sl.onclick = () => exportAs(d.id, 'slides');
+  const hs = $('#btnHistSpk'); if (hs) hs.onclick = () => openHistSpeakerModal(d);
+  const od = $('#btnOpenDir'); if (od) od.onclick = () => openFolder(d);
   const ns = $('#notesSearch');
   if (ns) ns.oninput = () => {
     S.notesSearch = ns.value;
-    $('#notesTranscript').innerHTML = transcriptHtml(d.utterances || [], S.notesSearch, hasAudio);
+    $('#notesTranscript').innerHTML = transcriptHtml(d.utterances || [], S.notesSearch, hasAudio, colors);
     if (hasAudio) bindTranscriptSeek('#notesTranscript', '#notesAudio');
   };
   if (hasAudio) bindTranscriptSeek('#notesTranscript', '#notesAudio');
   const asel = $('#notesAudioSel');
-  if (asel) asel.onchange = () => { $('#notesAudio').src = asel.value; $('#notesAudio').play().catch(() => {}); };
+  if (asel) asel.onchange = () => { $('#notesAudio').src = asel.value; };
+  $$('.action-row').forEach((b) => (b.onclick = () => notesAction(b.dataset.act, d)));
 
-  $$('.link-item').forEach((li) => (li.onclick = () => notesAction(li.dataset.act, d)));
-}
-
-function readFileAsBase64(file) {
-  return new Promise((resolve, reject) => {
-    const fr = new FileReader();
-    fr.onload = () => {
-      const res = String(fr.result || '');
-      const idx = res.indexOf(',');
-      resolve(idx >= 0 ? res.slice(idx + 1) : res);
-    };
-    fr.onerror = () => reject(new Error('读取文件失败'));
-    fr.readAsDataURL(file);
-  });
-}
-
-function openAttachmentsModal(d) {
-  const render = (det) => {
-    const list = det.attachments || [];
-    openModal(`<h3>会议附件（${list.length}）</h3>
-      <div style="margin-bottom:12px">
-        <input type="file" id="attachFileInput" />
-      </div>
-      <div>${list.map((a) => `
-        <div class="attach-row">
-          <a href="${esc(a.url)}" target="_blank" style="color:var(--blue);text-decoration:none;word-break:break-all">${esc(a.name)}</a>
-          <div class="inline">
-            <span class="muted" style="font-size:12px">${formatBytes(a.size)}</span>
-            <button class="icon-btn a-rm" data-name="${esc(a.name)}" title="删除">${ICON.trash}</button>
-          </div>
-        </div>`).join('') || '<div class="empty-hint">还没有上传附件</div>'}</div>
-      <div class="modal-foot"><button class="btn primary" id="mOk">关闭</button></div>`);
-    $('#mOk').onclick = closeModal;
-    $('#attachFileInput').onchange = async (ev) => {
-      const f = ev.target.files && ev.target.files[0];
-      if (!f) return;
-      try {
-        toast('正在上传附件…');
-        const b64 = await readFileAsBase64(f);
-        const r = await api(`/api/sessions/${encodeURIComponent(det.id)}/attachments`, {
-          name: f.name, content_base64: b64,
-        });
-        S.notesDetail = r.session;
-        renderNotes();
-        render(r.session);
-        toast('附件已上传');
-      } catch (e) { toast(e.message, true); }
-    };
-    $$('.a-rm').forEach((btn) => {
-      btn.onclick = async () => {
-        try {
-          const r = await api(`/api/sessions/${encodeURIComponent(det.id)}/attachments/delete`, {
-            name: btn.dataset.name,
-          });
-          S.notesDetail = r.session;
-          renderNotes();
-          render(r.session);
-          toast('已删除附件');
-        } catch (e) { toast(e.message, true); }
-      };
-    });
+  $('#btnAttach').onclick = () => $('#attachFileInput').click();
+  $('#attachFileInput').onchange = async (ev) => {
+    const f = ev.target.files && ev.target.files[0];
+    if (!f) return;
+    try {
+      toast('Uploading attachment…');
+      const r = await api(`/api/sessions/${encodeURIComponent(d.id)}/attachments`, { name: f.name, content_base64: await readFileAsBase64(f) });
+      S.notesDetail = r.session; renderNotes(); toast('Attachment added');
+    } catch (e) { toast(e.message, true); }
   };
-  render(d);
+  $$('.a-rm').forEach((btn) => (btn.onclick = async () => {
+    try {
+      const r = await api(`/api/sessions/${encodeURIComponent(d.id)}/attachments/delete`, { name: btn.dataset.name });
+      S.notesDetail = r.session; renderNotes(); toast('Attachment removed');
+    } catch (e) { toast(e.message, true); }
+  }));
+
+  if (S.wikiJump && S.wikiJump.id === d.id) {
+    if (S.notesTab !== 'transcript') { S.notesTab = 'transcript'; renderNotes(); return; }
+    const row = $$('#notesTranscript .tx-row').find((el) => Math.abs(Number(el.dataset.start) - Number(S.wikiJump.start)) < 0.01);
+    if (row) { row.scrollIntoView({ block: 'center' }); row.classList.add('cited'); }
+    S.wikiJump = null;
+  }
+}
+
+function exportAs(id, fmt) { window.open(`/api/sessions/${encodeURIComponent(id)}/export?format=${fmt}`, '_blank'); }
+function openFolder(d) { api(`/api/sessions/${encodeURIComponent(d.id)}/open-folder`, {}).catch((e) => toast(e.message, true)); }
+
+function watchJob(id) {
+  clearInterval(S.jobTimer);
+  S.jobTimer = setInterval(async () => {
+    try {
+      const r = await api('/api/sessions/' + encodeURIComponent(id));
+      const job = r.session.job;
+      if (S.view === 'notes' && S.notesId === id) {
+        S.notesDetail = r.session;
+        if (!job || !job.running) renderNotes();
+        else {
+          const box = $('#notesWrap .callout.info div');
+          if (box) box.innerHTML = `<b>Processing…</b> ${esc(job.progress || '')}`; else renderNotes();
+        }
+      }
+      if (!job || job.done || !job.running) {
+        clearInterval(S.jobTimer);
+        if (job && job.error) toast('Processing failed: ' + job.error, true);
+        else if (job) toast(job.warning || 'Processing complete', !!job.warning);
+        refreshSessions();
+      }
+    } catch (e) { clearInterval(S.jobTimer); }
+  }, 1300);
+}
+
+async function regenerate(d) {
+  try {
+    await api(`/api/sessions/${encodeURIComponent(d.id)}/regenerate`, {});
+    toast('Generating notes…');
+    loadNotes(d.id);
+    watchJob(d.id);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function reprocess(d) {
+  const ok = await confirmDialog({
+    title: 'Re-transcribe this meeting?',
+    body: 'The audio is transcribed again with the current speech settings and the notes are regenerated. Existing transcript edits will be replaced.',
+    okText: 'Re-transcribe',
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/sessions/${encodeURIComponent(d.id)}/process`, { summary: true, correct: true });
+    toast('Re-transcribing and generating notes…');
+    loadNotes(d.id);
+    watchJob(d.id);
+  } catch (e) { toast(e.message, true); }
+}
+
+function renameMeeting(d) {
+  openModal(`<h3>Rename meeting</h3>
+    <div class="field"><span class="field-label">Title</span><input id="rnInput" value="${esc(displayTitle(d.title))}"/></div>
+    <div class="modal-foot"><button class="btn secondary" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>`);
+  const input = $('#rnInput'); input.focus(); input.select();
+  $('#mCancel').onclick = closeModal;
+  const save = async () => {
+    const title = input.value.trim();
+    if (!title) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(d.id)}/rename`, { title });
+      closeModal(); toast('Meeting renamed');
+      await refreshSessions(); loadNotes(d.id);
+    } catch (e) { toast(e.message, true); }
+  };
+  $('#mOk').onclick = save;
+  input.onkeydown = (e) => { if (e.key === 'Enter') save(); };
+}
+
+async function deleteMeeting(d) {
+  const ok = await confirmDialog({
+    title: 'Move this meeting to trash?',
+    body: 'The recording, transcript and notes move to recordings/.trash. You can restore them from Trash on the Meetings page.',
+    okText: 'Move to trash', danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/sessions/${encodeURIComponent(d.id)}/delete`, {});
+    toast('Moved to trash');
+    S.notesId = null; S.notesDetail = null;
+    await refreshSessions();
+    showView('history');
+  } catch (e) { toast(e.message, true); }
 }
 
 function notesAction(act, d) {
-  if (act === 'audio') {
-    const el = $('#notesAudio');
-    if (el) { el.scrollIntoView({ block: 'center' }); el.play().catch(() => {}); }
-    else toast('这个会议没有录音文件');
-    return;
-  }
-  if (act === 'attach') { openAttachmentsModal(d); return; }
+  if (act === 'follow') { followupForm(null, d); return; }
+  if (act === 'ask') { openAskModal(d); return; }
   if (act === 'tasks') {
     const rows = (d.summary && d.summary.actions) || [];
-    if (!rows.length) { toast('没有待办可提取'); return; }
-    const csv = '\uFEFF任务,负责人,截止时间,状态\n' +
-      rows.map((a) => [a.task, a.owner, a.due, a.status].map((x) => `"${String(x).replace(/"/g, '""')}"`).join(',')).join('\n');
+    if (!rows.length) { toast('No action items to copy'); return; }
+    const csv = '\uFEFFTask,Owner,Due,Status\n' +
+      rows.map((a) => [a.task, a.owner, a.due, statusLabel(a.status)].map((x) => `"${String(x).replace(/"/g, '""')}"`).join(',')).join('\n');
     copyText(csv);
-    openModal(`<h3>待办清单（已复制 CSV）</h3><pre>${esc(csv)}</pre>
-      <div class="modal-foot"><button class="btn primary" id="mOk">好</button></div>`);
-    $('#mOk').onclick = closeModal;
+    toast(`${rows.length} action item${rows.length === 1 ? '' : 's'} copied as CSV`);
     return;
   }
   if (act === 'email') {
-    openModal('<h3>正在生成汇报邮件…</h3><div class="empty-hint">调用 AI 中，通常 10~30 秒</div>');
+    openModal(`<h3>Drafting recap email…</h3><p class="modal-sub">The AI is writing a summary for stakeholders. This usually takes 10–30 seconds.</p>
+      <div class="skeleton" style="height:180px"></div>`);
     api(`/api/sessions/${encodeURIComponent(d.id)}/email`, {}).then((r) => {
-      openModal(`<h3>汇报邮件</h3><pre>${esc(r.text)}</pre>
-        <div class="modal-foot"><button class="btn ghost" id="mCopy">复制</button>
-        <button class="btn primary" id="mOk">关闭</button></div>`);
+      openModal(`<h3>Recap email</h3><p class="modal-sub">Review and edit before sending.</p><pre>${esc(r.text)}</pre>
+        <div class="modal-foot"><button class="btn secondary" id="mOk">Close</button><button class="btn primary" id="mCopy">${ICON.copy} Copy</button></div>`, 'lg');
       $('#mOk').onclick = closeModal;
-      $('#mCopy').onclick = () => { copyText(r.text); toast('已复制'); };
+      $('#mCopy').onclick = () => { copyText(r.text); toast('Email copied'); };
     }).catch((e) => {
-      openModal(`<h3>生成失败</h3><p class="muted">${esc(e.message)}</p>
-        <div class="modal-foot"><button class="btn primary" id="mOk">关闭</button></div>`);
+      openModal(`<h3>Couldn’t draft the email</h3><p class="modal-sub">${esc(e.message)}</p>
+        <div class="modal-foot"><button class="btn primary" id="mOk">Close</button></div>`);
       $('#mOk').onclick = closeModal;
     });
-    return;
   }
-  if (act === 'ask') openAskModal(d);
 }
 
 function openAskModal(d) {
   const history = [];
-  const render = () => {
-    openModal(`<h3>问这次会议</h3>
-      <div class="kb-chat" id="askChat" style="max-height:40vh">${history.map((h) =>
-        `<div class="bubble ${h.role === 'user' ? 'q' : 'a'}">${esc(h.content)}</div>`).join('') ||
-        '<div class="empty-hint">基于这场会议的转写和纪要提问</div>'}</div>
-      <div class="kb-input"><input id="askInput" placeholder="例如：谁负责数据维护？"/>
-        <button class="btn primary sm" id="askGo">提问</button></div>
-      <div class="modal-foot"><button class="btn ghost" id="mOk">关闭</button></div>`);
-    $('#mOk').onclick = closeModal;
-    const go = async () => {
-      const q = $('#askInput').value.trim();
-      if (!q) return;
-      history.push({ role: 'user', content: q });
-      history.push({ role: 'assistant', content: '思考中…' });
-      render();
-      try {
-        const r = await api(`/api/sessions/${encodeURIComponent(d.id)}/ask`, { question: q, history: history.slice(0, -2) });
-        history[history.length - 1].content = r.text;
-      } catch (e) { history[history.length - 1].content = '出错：' + e.message; }
-      render();
-    };
-    $('#askGo').onclick = go;
-    $('#askInput').onkeydown = (ev) => { if (ev.key === 'Enter') go(); };
+  const draw = () => {
+    $('#askChat').innerHTML = history.map((h) => `<div class="bubble ${h.role === 'user' ? 'q' : 'a'}${h.pending ? ' thinking' : ''}">${esc(h.content)}</div>`).join('') ||
+      `<div class="chat-welcome"><div class="cw-ico">${ICON.chat}</div><p>Ask anything about “${esc(displayTitle(d.title))}”. Answers are grounded in the transcript and notes.</p>
+       <div class="suggestions">${['What were the key decisions?', 'Who owns the next steps?', 'What risks were raised?'].map((q) => `<button class="suggestion" type="button">${q}</button>`).join('')}</div></div>`;
+    $$('#askChat .suggestion').forEach((b) => (b.onclick = () => { $('#askInput').value = b.textContent; go(); }));
+    const c = $('#askChat'); c.scrollTop = c.scrollHeight;
   };
-  render();
+  const go = async () => {
+    const q = $('#askInput').value.trim();
+    if (!q) return;
+    $('#askInput').value = '';
+    const prior = history.filter((h) => !h.pending).map(({ role, content }) => ({ role, content }));
+    history.push({ role: 'user', content: q }, { role: 'assistant', content: 'Thinking…', pending: true });
+    draw();
+    try {
+      const r = await api(`/api/sessions/${encodeURIComponent(d.id)}/ask`, { question: q, history: prior });
+      Object.assign(history[history.length - 1], { content: r.text, pending: false });
+    } catch (e) { Object.assign(history[history.length - 1], { content: 'Error: ' + e.message, pending: false }); }
+    draw();
+  };
+  openModal(`<h3>Ask about this meeting</h3>
+    <div class="kb-chat" id="askChat" style="height:46vh;padding:16px 4px"></div>
+    <div class="inline-form" style="margin-top:12px"><input id="askInput" placeholder="e.g. Who is responsible for data maintenance?"/>
+      <button class="btn primary" id="askGo">${ICON.send} Ask</button></div>
+    <div class="modal-foot"><button class="btn secondary" id="mOk">Close</button></div>`, 'lg');
+  $('#mOk').onclick = closeModal;
+  $('#askGo').onclick = go;
+  $('#askInput').onkeydown = (ev) => { if (ev.key === 'Enter') go(); };
+  $('#askInput').focus();
+  draw();
 }
 
 function openEditSummary() {
   const d = S.notesDetail;
   const s = d.summary || { overview: '', topics: [], actions: [], decisions: [], risks: [] };
-  const actions = (s.actions || []).map((a) => ({ ...a }));
-  const html = () => `
-    <h3>编辑会议纪要</h3>
-    <label class="field"><span class="field-label">会议概述</span>
-      <textarea id="eOverview" rows="4">${esc(s.overview || '')}</textarea></label>
-    <label class="field"><span class="field-label">关键议题（每行：标题｜内容）</span>
-      <textarea id="eTopics" rows="4">${esc((s.topics || []).map((t) => `${t.title}｜${t.detail}`).join('\n'))}</textarea></label>
-    <label class="field"><span class="field-label">会议决议（每行一条）</span>
-      <textarea id="eDecisions" rows="3">${esc((s.decisions || []).join('\n'))}</textarea></label>
-    <label class="field"><span class="field-label">风险 / 问题（每行一条）</span>
-      <textarea id="eRisks" rows="3">${esc((s.risks || []).join('\n'))}</textarea></label>
-    <div class="field"><span class="field-label">行动项</span>
-      <div id="eActions">${actions.map((a, i) => actionRow(a, i)).join('')}</div>
-      <button class="btn ghost sm" id="eAddAction" style="margin-top:8px">+ 添加一条</button></div>
-    <div class="modal-foot"><button class="btn ghost" id="mCancel">取消</button>
-      <button class="btn primary" id="mOk">保存</button></div>`;
-  const actionRow = (a, i) => `<div class="inline" style="margin-bottom:6px" data-i="${i}">
-      <input type="text" class="a-task" value="${esc(a.task)}" placeholder="事项" style="flex:2"/>
-      <input type="text" class="a-owner" value="${esc(a.owner)}" placeholder="负责人" style="flex:1"/>
-      <input type="text" class="a-due" value="${esc(a.due)}" placeholder="期限" style="flex:1"/>
-      <select class="a-status" style="width:110px">
-        ${['未开始', '进行中', '已完成'].map((x) => `<option ${a.status === x ? 'selected' : ''}>${x}</option>`).join('')}
-      </select>
-      <button class="icon-btn a-del" title="删除">${ICON.trash}</button></div>`;
-  openModal(html());
-  const syncActionsFromDom = () => {
+  const actions = (s.actions || []).map((a) => ({ ...a, status: statusCanon(a.status) }));
+  const actionRow = (a, i) => `<div class="edit-action" data-i="${i}">
+      <input type="text" class="a-task" value="${esc(a.task)}" placeholder="Task"/>
+      <input type="text" class="a-owner" value="${esc(a.owner === '—' ? '' : a.owner)}" placeholder="Owner"/>
+      <input type="text" class="a-due" value="${esc(a.due === '—' ? '' : a.due)}" placeholder="Due"/>
+      <select class="a-status">${[['未开始', 'Not started'], ['进行中', 'In progress'], ['已完成', 'Done']].map(([v, l]) =>
+        `<option value="${v}" ${a.status === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <button class="icon-btn a-del" title="Remove" type="button">${ICON.trash}</button></div>`;
+  openModal(`<h3>Edit meeting notes</h3><p class="modal-sub">Changes are saved to summary.json and summary.md.</p>
+    <div class="field"><span class="field-label">Overview</span><textarea id="eOverview" rows="4">${esc(s.overview || '')}</textarea></div>
+    <div class="field"><span class="field-label">Key topics <em>one per line · Title | details</em></span>
+      <textarea id="eTopics" rows="4">${esc((s.topics || []).map((t) => `${t.title} | ${t.detail}`).join('\n'))}</textarea></div>
+    <div class="form-grid">
+      <div class="field"><span class="field-label">Decisions <em>one per line</em></span><textarea id="eDecisions" rows="4">${esc((s.decisions || []).join('\n'))}</textarea></div>
+      <div class="field"><span class="field-label">Risks &amp; issues <em>one per line</em></span><textarea id="eRisks" rows="4">${esc((s.risks || []).join('\n'))}</textarea></div>
+    </div>
+    <div class="field"><span class="field-label">Action items</span>
+      <div id="eActions">${actions.map(actionRow).join('')}</div>
+      <button class="btn ghost sm" id="eAddAction" type="button" style="align-self:flex-start">${ICON.plus} Add action item</button></div>
+    <div class="modal-foot"><button class="btn secondary" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save changes</button></div>`, 'lg');
+  const sync = () => {
     actions.length = 0;
-    $$('#eActions [data-i]').forEach((row) => {
-      actions.push({
-        task: $('.a-task', row).value,
-        owner: $('.a-owner', row).value,
-        due: $('.a-due', row).value,
-        status: $('.a-status', row).value,
-      });
-    });
+    $$('#eActions [data-i]').forEach((row) => actions.push({
+      task: $('.a-task', row).value, owner: $('.a-owner', row).value, due: $('.a-due', row).value, status: $('.a-status', row).value,
+    }));
   };
-  const bind = () => $$('.a-del').forEach((b) => (b.onclick = () => {
-    syncActionsFromDom();
-    const i = Number(b.closest('[data-i]').dataset.i);
-    actions.splice(i, 1);
-    $('#eActions').innerHTML = actions.map((a, j) => actionRow(a, j)).join('');
-    bind();
-  }));
+  const redraw = () => { $('#eActions').innerHTML = actions.map(actionRow).join(''); bind(); };
+  const bind = () => $$('.a-del').forEach((b) => (b.onclick = () => { sync(); actions.splice(Number(b.closest('[data-i]').dataset.i), 1); redraw(); }));
   bind();
-  $('#eAddAction').onclick = () => {
-    syncActionsFromDom();
-    actions.push({ task: '', owner: '—', due: '—', status: '未开始' });
-    $('#eActions').innerHTML = actions.map((a, j) => actionRow(a, j)).join('');
-    bind();
-  };
+  $('#eAddAction').onclick = () => { sync(); actions.push({ task: '', owner: '', due: '', status: '未开始' }); redraw(); };
   $('#mCancel').onclick = closeModal;
   $('#mOk').onclick = async () => {
+    const lines = (id) => $(id).value.split('\n').map((l) => l.trim()).filter(Boolean);
     const next = {
       overview: $('#eOverview').value.trim(),
-      topics: $('#eTopics').value.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
-        const p = l.split('｜');
-        return { title: (p[0] || '').trim(), detail: p.slice(1).join('｜').trim() };
+      topics: lines('#eTopics').map((l) => {
+        const p = l.split(/\s*[|｜]\s*/);
+        return { title: (p[0] || '').trim(), detail: p.slice(1).join(' | ').trim() };
       }),
-      decisions: $('#eDecisions').value.split('\n').map((l) => l.trim()).filter(Boolean),
-      risks: $('#eRisks').value.split('\n').map((l) => l.trim()).filter(Boolean),
+      decisions: lines('#eDecisions'),
+      risks: lines('#eRisks'),
       actions: $$('#eActions [data-i]').map((row) => ({
         task: $('.a-task', row).value.trim(),
         owner: $('.a-owner', row).value.trim() || '—',
@@ -1012,237 +1467,8 @@ function openEditSummary() {
     };
     try {
       const r = await api(`/api/sessions/${encodeURIComponent(d.id)}/summary/edit`, { summary: next });
-      S.notesDetail = r.session;
-      closeModal(); renderNotes(); toast('已保存');
+      S.notesDetail = r.session; closeModal(); renderNotes(); toast('Notes saved');
     } catch (e) { toast(e.message, true); }
-  };
-}
-
-function openExportMenu(ev, id) {
-  openModal(`<h3>导出</h3>
-    <div class="link-list">
-      <div class="link-item" data-f="md"><span class="li-ico">${ICON.doc}</span>会议纪要（Markdown）${ICON.chev}</div>
-      <div class="link-item" data-f="slides"><span class="li-ico">${ICON.ppt}</span>摘要幻灯片（独立 HTML）${ICON.chev}</div>
-      <div class="link-item" data-f="txt"><span class="li-ico">${ICON.doc}</span>文字稿（纯文本）${ICON.chev}</div>
-      <div class="link-item" data-f="json"><span class="li-ico">${ICON.doc}</span>全部数据（JSON）${ICON.chev}</div>
-    </div><div class="modal-foot"><button class="btn ghost" id="mOk">关闭</button></div>`);
-  $('#mOk').onclick = closeModal;
-  $$('.link-item').forEach((li) => (li.onclick = () => {
-    window.open(`/api/sessions/${encodeURIComponent(id)}/export?format=${li.dataset.f}`, '_blank');
-    closeModal();
-  }));
-}
-
-async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); }
-  catch (e) {
-    const ta = document.createElement('textarea');
-    ta.value = text; document.body.appendChild(ta); ta.select();
-    document.execCommand('copy'); ta.remove();
-  }
-}
-
-function pollJob(id, onDone) {
-  const t = setInterval(async () => {
-    try {
-      const r = await api('/api/sessions/' + encodeURIComponent(id));
-      const job = r.session.job;
-      if (job && job.done) {
-        clearInterval(t);
-        if (job.error) toast('处理失败：' + job.error, true);
-        else { toast(job.warning || '完成', !!job.warning); onDone && onDone(); }
-      }
-    } catch (e) { clearInterval(t); }
-  }, 1200);
-}
-
-// ---------------------------------------------------------------- 会议记录
-async function loadHistory() {
-  const [res, tr] = await Promise.all([
-    api('/api/sessions?q=' + encodeURIComponent(S.histQuery) + '&sort=' + S.histSort),
-    api('/api/trash').catch(() => ({ items: [] })),
-  ]);
-  S.sessions = res.sessions;
-  S.trashCount = (tr.items || []).length;
-  const tb = $('#trashBadge');
-  if (tb) tb.textContent = S.trashCount ? `(${S.trashCount})` : '';
-  renderHistoryList();
-  if (S.selId && S.sessions.some((s) => s.id === S.selId)) await selectSession(S.selId);
-  else if (S.sessions.length) await selectSession(S.sessions[0].id);
-  else $('#histDetail').innerHTML = '<div class="empty-hint">没有匹配的会议</div>';
-}
-
-function renderHistoryList() {
-  const per = 8;
-  const total = S.sessions.length;
-  const pages = Math.max(1, Math.ceil(total / per));
-  S.histPage = Math.min(S.histPage, pages);
-  const items = S.sessions.slice((S.histPage - 1) * per, S.histPage * per);
-  const sortText = { recent: '最近优先', duration: '时长优先', title: '名称排序' }[S.histSort] || '最近优先';
-  $('#histCount').innerHTML = `<span>共 ${total} 条会议记录</span><span class="muted">${sortText}</span>`;
-  $('#histList').innerHTML = items.map((s) => `
-    <button type="button" class="hist-item ${s.id === S.selId ? 'active' : ''}" data-id="${esc(s.id)}">
-      <div class="hist-title">${esc(s.title)}</div>
-      <div class="hist-sub">${esc(s.started_at)}（${Math.round(s.duration / 60)} 分钟）</div>
-      <div class="tags">${s.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}
-        ${s.has_summary ? '<span class="tag" style="background:#e7f8f0;color:#067647">已生成纪要</span>' : ''}
-        ${!s.has_transcript ? '<span class="tag" style="background:#fff4e5;color:#b54708">无转写</span>' : ''}</div>
-    </button>`).join('') || '<div class="empty-hint">还没有会议记录</div>';
-  $$('#histList .hist-item').forEach((el) => (el.onclick = () => selectSession(el.dataset.id)));
-  let pg = '';
-  if (pages > 1) {
-    pg += `<button data-p="${S.histPage - 1}" ${S.histPage === 1 ? 'disabled' : ''}>‹</button>`;
-    for (let i = 1; i <= pages; i++) {
-      if (pages > 7 && i > 2 && i < pages - 1 && Math.abs(i - S.histPage) > 1) {
-        if (i === 3) pg += '<span class="muted">…</span>';
-        continue;
-      }
-      pg += `<button data-p="${i}" class="${i === S.histPage ? 'active' : ''}">${i}</button>`;
-    }
-    pg += `<button data-p="${S.histPage + 1}" ${S.histPage === pages ? 'disabled' : ''}>›</button>`;
-  }
-  $('#histPager').innerHTML = pg;
-  $$('#histPager button').forEach((b) => (b.onclick = () => {
-    const p = Number(b.dataset.p);
-    if (p >= 1) { S.histPage = p; renderHistoryList(); }
-  }));
-}
-
-async function selectSession(id) {
-  S.selId = id;
-  renderHistoryList();
-  try {
-    const r = await api('/api/sessions/' + encodeURIComponent(id));
-    if (S.selId !== id) return;
-    S.selDetail = r.session;
-    renderHistoryDetail();
-    if (S.wikiJump && S.wikiJump.id === id) {
-      const row = $$('#histText .utt').find(el => Number(el.dataset.start) === S.wikiJump.start);
-      if (row) { row.scrollIntoView({ block: 'center' }); row.classList.add('wiki-cited'); }
-      S.wikiJump = null;
-    }
-  } catch (e) {
-    $('#histDetail').innerHTML = `<div class="empty-hint">${esc(e.message)}</div>`;
-  }
-}
-
-function renderHistoryDetail() {
-  const d = S.selDetail;
-  if (!d) return;
-  const hasAudio = !!(d.audio && d.audio.length);
-  const tabs = [['text', '转写全文'], ['people', '参会人'], ['info', '会议信息']];
-  let body = '';
-  if (S.histTab === 'text') {
-    body = `<div class="mini-card"><h4>${ICON.doc} 转写全文</h4>
-      <div class="search-box" style="margin-bottom:10px">${ICON.doc}
-        <input id="histTextSearch" placeholder="搜索转写内容…"/></div>
-      ${hasAudio ? '<div class="muted" style="font-size:12px;margin-bottom:8px">提示：点击任意发言行可跳转上方录音播放位置</div>' : ''}
-      <div id="histText">${transcriptHtml(d.utterances || [], '', hasAudio)}</div></div>`;
-  } else if (S.histTab === 'people') {
-    body = `<div class="mini-card"><h4>${ICON.users} 参会人发言统计
-        <button class="btn ghost sm" id="btnHistSpk2" style="margin-left:auto">${ICON.edit} 重命名 / 合并说话人</button></h4>
-      <div class="talkbar" style="margin:0 0 12px">${(d.speakers || []).map((s) =>
-        `<i style="width:${s.percent}%;background:${esc(s.color)}"></i>`).join('')}</div>
-      ${(d.speakers || []).map((s) => `<div class="talk-row" style="padding:8px 0">
-        <span class="dot" style="background:${esc(s.color)}"></span>
-        <span><b>${esc(s.name)}</b> <span class="muted">${s.count} 句</span></span>
-        <span class="pct">${s.percent}%</span><span class="sec">${ms(s.seconds)}</span></div>`).join('') ||
-        '<div class="empty-hint">没有数据</div>'}
-      <h4 style="margin:18px 0 10px">${ICON.chat} 各人主要观点</h4>
-      ${((d.summary && d.summary.participants) || []).map((p) =>
-        `<div class="insight-item"><b>${esc(p.name)}（${esc(p.role)}）</b>
-          ${(p.points || []).map((x) => `<div>· ${esc(x)}</div>`).join('')}</div>`).join('') ||
-        '<div class="muted">生成纪要后这里会有每个人的观点</div>'}</div>`;
-  } else {
-    body = `<div class="mini-card"><h4>${ICON.info} 会议信息
-        <button class="btn ghost sm" id="btnHistOpenDir" style="margin-left:auto">打开文件夹</button></h4>
-      <dl class="kv">
-        <dt>会议名称</dt><dd>${esc(d.title)}</dd>
-        <dt>开始时间</dt><dd>${esc(d.started_at)}</dd>
-        <dt>时长</dt><dd>${ms(d.duration)}</dd>
-        <dt>参会人</dt><dd>${esc((d.speakers || []).map((s) => s.name).join('、') || '—')}</dd>
-        <dt>发言条数</dt><dd>${d.utterance_count}</dd>
-        <dt>录音设备</dt><dd>${esc((d.devices || []).join('、') || '—')}</dd>
-        <dt>保存位置</dt><dd style="word-break:break-all">${esc(d.dir)}</dd>
-      </dl></div>`;
-  }
-
-  $('#histDetail').innerHTML = `
-    <div class="detail-head">
-      <div>
-        <h3 class="detail-title">${esc(d.title)}</h3>
-        <div class="detail-meta">
-          <span>${ICON.cal} ${esc(d.started_at)}</span>
-          <span>${ICON.clock} ${Math.round(d.duration / 60)} 分钟</span>
-          <span>${ICON.users} 参会人：${d.speaker_count}</span>
-        </div>
-      </div>
-      <div class="notes-tools">
-        <button class="btn primary sm" id="btnHistNotes">查看纪要</button>
-        <button class="btn ghost sm" id="btnHistFollow">添加跟进</button>
-        <details class="record-more"><summary>更多操作</summary><div>
-        <button class="btn ghost sm" id="btnHistRename">${ICON.edit} 改名</button>
-        <button class="btn ghost sm" id="btnHistReprocess">${ICON.refresh} 重新转写</button>
-        <button class="btn ghost sm" id="btnHistDelete">${ICON.trash} 删除</button>
-        </div></details>
-      </div>
-    </div>
-    <div class="tabs" style="margin-top:12px;padding:0">
-      ${tabs.map(([k, n]) => `<button class="tab ${S.histTab === k ? 'active' : ''}" data-htab="${k}">${n}</button>`).join('')}
-    </div>
-    ${hasAudio ? `<div class="audio-bar">
-      <select id="histAudioSel">${d.audio.map((a) => `<option value="${esc(a.url)}">${esc(a.name)}</option>`).join('')}</select>
-      <audio id="histAudio" controls src="${esc(d.audio[0].url)}"></audio></div>` : ''}
-    <div class="detail-grid" style="grid-template-columns:1fr">${body}</div>`;
-
-  $$('[data-htab]').forEach((b) => (b.onclick = () => { S.histTab = b.dataset.htab; renderHistoryDetail(); }));
-  $('#btnHistNotes').onclick = () => { S.notesId = d.id; showView('notes'); };
-  $('#btnHistFollow').onclick = () => followupForm(null, d);
-  const hs = $('#histTextSearch');
-  if (hs) hs.oninput = () => {
-    $('#histText').innerHTML = transcriptHtml(d.utterances || [], hs.value, hasAudio);
-    if (hasAudio) bindTranscriptSeek('#histText', '#histAudio');
-  };
-  if (hasAudio) bindTranscriptSeek('#histText', '#histAudio');
-  const asel = $('#histAudioSel');
-  if (asel) asel.onchange = () => { $('#histAudio').src = asel.value; };
-  const openDirBtn = $('#btnHistOpenDir');
-  if (openDirBtn) openDirBtn.onclick = () => api(`/api/sessions/${encodeURIComponent(d.id)}/open-folder`, {}).catch((e) => toast(e.message, true));
-  const spkBtn2 = $('#btnHistSpk2');
-  if (spkBtn2) spkBtn2.onclick = () => openHistSpeakerModal(d);
-  $('#btnHistRename').onclick = () => {
-    openModal(`<h3>改名</h3><input id="rnInput" value="${esc(d.title)}"/>
-      <div class="modal-foot"><button class="btn ghost" id="mCancel">取消</button>
-      <button class="btn primary" id="mOk">保存</button></div>`);
-    $('#mCancel').onclick = closeModal;
-    $('#mOk').onclick = async () => {
-      const title = $('#rnInput').value.trim();
-      if (!title) return;
-      await api(`/api/sessions/${encodeURIComponent(d.id)}/rename`, { title });
-      closeModal(); loadHistory(); toast('已改名');
-    };
-  };
-  $('#btnHistReprocess').onclick = async () => {
-    try {
-      await api(`/api/sessions/${encodeURIComponent(d.id)}/process`, { summary: true, correct: true });
-      toast('正在重新转写并生成纪要…');
-      pollJob(d.id, () => selectSession(d.id));
-    } catch (e) { toast(e.message, true); }
-  };
-  $('#btnHistDelete').onclick = () => {
-    openModal(`<h3>删除这场会议？</h3><p class="muted">录音、文字稿和纪要会一起移到回收目录（recordings/.trash），可以手动恢复。</p>
-      <div class="modal-foot"><button class="btn ghost" id="mCancel">取消</button>
-      <button class="btn danger" id="mOk">删除</button></div>`);
-    $('#mCancel').onclick = closeModal;
-    $('#mOk').onclick = async () => {
-      try {
-        await api(`/api/sessions/${encodeURIComponent(d.id)}/delete`, {});
-        closeModal();
-        S.selId = null; S.selDetail = null;
-        toast('已移到回收目录');
-        loadHistory();
-      } catch (e) { toast(e.message, true); }
-    };
   };
 }
 
@@ -1250,186 +1476,179 @@ function openHistSpeakerModal(d) {
   const sp = d.speakers || [];
   const rows = sp.map((s) => `
     <div class="spk-edit-row" data-label="${esc(s.name)}">
-      <div class="avatar" style="background:${esc(s.color)}">${esc(s.initials)}</div>
-      <input type="text" value="${esc(s.name)}" class="spk-name-input" />
-      <select class="spk-merge">
-        <option value="">合并到…</option>
-        ${sp.filter((x) => x.name !== s.name)
-          .map((x) => `<option value="${esc(x.name)}">${esc(x.name)}</option>`).join('')}
+      ${avatar(s.name, s.color)}
+      <input type="text" value="${esc(speakerLabel(s.name))}" class="spk-name-input" />
+      <select class="spk-merge"><option value="">Merge into…</option>
+        ${sp.filter((x) => x.name !== s.name).map((x) => `<option value="${esc(x.name)}">${esc(speakerLabel(x.name))}</option>`).join('')}
       </select>
-      <span class="muted">${ms(s.seconds)}</span>
+      <span class="muted sm mono">${ms(s.seconds)}</span>
     </div>`).join('');
-  openModal(`<h3>重命名 / 合并说话人</h3>
-    <p class="muted">修改会同步写入 session.json、transcript.json 和 transcript.md。</p>
-    ${rows || '<div class="empty-hint">该会议还没有识别到说话人</div>'}
-    <div class="modal-foot"><button class="btn ghost" id="mCancel">取消</button>
-      <button class="btn primary" id="mOk">保存</button></div>`);
+  openModal(`<h3>Rename or merge speakers</h3>
+    <p class="modal-sub">Updates session.json, transcript.json and transcript.md for this meeting.</p>
+    ${rows || emptyState('users', 'No speakers in this meeting', '')}
+    <div class="modal-foot"><button class="btn secondary" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>`);
   $('#mCancel').onclick = closeModal;
   $('#mOk').onclick = async () => {
     for (const row of $$('.spk-edit-row')) {
       const label = row.dataset.label;
       const name = $('.spk-name-input', row).value.trim();
       const merge = $('.spk-merge', row).value;
-      if (merge) {
-        await api(`/api/sessions/${encodeURIComponent(d.id)}/speaker/merge`, { src: label, dst: merge })
-          .catch((e) => toast(e.message, true));
-      } else if (name && name !== label) {
-        await api(`/api/sessions/${encodeURIComponent(d.id)}/speaker/rename`, { label, name })
-          .catch((e) => toast(e.message, true));
-      }
+      if (merge) await api(`/api/sessions/${encodeURIComponent(d.id)}/speaker/merge`, { src: label, dst: merge }).catch((e) => toast(e.message, true));
+      else if (name && name !== label && name !== speakerLabel(label)) await api(`/api/sessions/${encodeURIComponent(d.id)}/speaker/rename`, { label, name }).catch((e) => toast(e.message, true));
     }
-    closeModal();
-    await loadHistory();
-    toast('说话人已更新');
+    closeModal(); toast('Speakers updated');
+    loadNotes(d.id);
   };
 }
 
+// =====================================================================
+// Trash & import
+// =====================================================================
 async function openTrashModal() {
   const render = async () => {
     const r = await api('/api/trash');
     const items = r.items || [];
     S.trashCount = items.length;
-    const tb = $('#trashBadge');
-    if (tb) tb.textContent = S.trashCount ? `(${S.trashCount})` : '';
-    openModal(`<h3>回收站（${items.length}）</h3>
-      <p class="muted">已删除的会议保存在 recordings/.trash，可以恢复或彻底清除。</p>
-      <div>${items.map((it) => `
-        <div class="trash-row">
-          <div><b>${esc(it.title)}</b><div class="muted" style="font-size:12px">删除于 ${esc(it.deleted_at)}</div></div>
-          <div class="inline">
-            <button class="btn outline sm t-restore" data-id="${esc(it.id)}">恢复</button>
-            <button class="btn danger sm t-purge" data-id="${esc(it.id)}">彻底删除</button>
-          </div>
-        </div>`).join('') || '<div class="empty-hint">回收站是空的</div>'}</div>
-      <div class="modal-foot">
-        ${items.length ? '<button class="btn danger" id="mEmpty">清空回收站</button>' : ''}
-        <button class="btn primary" id="mOk">关闭</button></div>`);
+    $('#trashBadge').textContent = S.trashCount || '';
+    openModal(`<h3>Trash</h3>
+      <p class="modal-sub">Deleted meetings are kept in recordings/.trash until you remove them permanently.</p>
+      <div>${items.map((it) => `<div class="trash-row">
+          <div><b>${esc(it.title)}</b><div class="muted sm">Deleted ${esc(fmtDateTime(it.deleted_at))}</div></div>
+          <div style="display:flex;gap:6px"><button class="btn secondary sm t-restore" data-id="${esc(it.id)}">Restore</button>
+            <button class="btn danger-ghost sm t-purge" data-id="${esc(it.id)}">Delete forever</button></div>
+        </div>`).join('') || emptyState('archive', 'Trash is empty', 'Meetings you delete appear here.')}</div>
+      <div class="modal-foot">${items.length ? '<button class="btn danger-ghost left" id="mEmpty">Empty trash</button>' : ''}
+        <button class="btn secondary" id="mOk">Close</button></div>`);
     $('#mOk').onclick = closeModal;
     const emp = $('#mEmpty');
     if (emp) emp.onclick = async () => {
-      await api('/api/trash/empty', {});
-      toast('回收站已清空');
-      render();
+      const ok = await confirmDialog({ title: 'Empty trash?', body: 'All meetings in the trash are permanently deleted. This can’t be undone.', okText: 'Empty trash', danger: true });
+      if (!ok) return render();
+      await api('/api/trash/empty', {}); toast('Trash emptied'); render();
     };
-    $$('.t-restore').forEach((b) => {
-      b.onclick = async () => {
-        try {
-          await api(`/api/trash/${encodeURIComponent(b.dataset.id)}/restore`, {});
-          toast('已恢复会议');
-          await loadHistory();
-          render();
-        } catch (e) { toast(e.message, true); }
-      };
-    });
-    $$('.t-purge').forEach((b) => {
-      b.onclick = async () => {
-        try {
-          await api(`/api/trash/${encodeURIComponent(b.dataset.id)}/purge`, {});
-          toast('已彻底删除');
-          render();
-        } catch (e) { toast(e.message, true); }
-      };
-    });
+    $$('.t-restore').forEach((b) => (b.onclick = async () => {
+      try { await api(`/api/trash/${encodeURIComponent(b.dataset.id)}/restore`, {}); toast('Meeting restored'); await loadHistory(); render(); }
+      catch (e) { toast(e.message, true); }
+    }));
+    $$('.t-purge').forEach((b) => (b.onclick = async () => {
+      try { await api(`/api/trash/${encodeURIComponent(b.dataset.id)}/purge`, {}); toast('Permanently deleted'); render(); }
+      catch (e) { toast(e.message, true); }
+    }));
   };
   render().catch((e) => toast(e.message, true));
 }
 
 function openImportModal() {
-  openModal(`<h3>导入本地音频</h3>
-    <p class="muted">支持 .wav（直接转写），以及 .mp3 / .m4a / .ogg（本机有 ffmpeg 时自动转码）。</p>
-    <label class="field"><span class="field-label">会议名称（留空则使用文件名）</span>
-      <input id="impTitle" type="text" placeholder="例如：项目复盘录音" /></label>
-    <label class="field"><span class="field-label">选择音频文件</span>
-      <input id="impFile" type="file" accept=".wav,.mp3,.m4a,.ogg,audio/*" /></label>
-    <label class="check"><input type="checkbox" id="impAutoProcess" checked /> 导入后立即转写并生成纪要</label>
-    <div class="modal-foot"><button class="btn ghost" id="mCancel">取消</button>
-      <button class="btn primary" id="mOk">开始导入</button></div>`);
+  openModal(`<h3>Import audio</h3>
+    <p class="modal-sub">WAV files are transcribed directly. MP3, M4A and OGG are converted automatically when ffmpeg is installed.</p>
+    <div class="field"><span class="field-label">Audio file</span><input id="impFile" type="file" accept=".wav,.mp3,.m4a,.ogg,audio/*" /></div>
+    <div class="field"><span class="field-label">Meeting title <em>defaults to the file name</em></span><input id="impTitle" type="text" placeholder="e.g. Project retrospective" /></div>
+    <label class="check"><input type="checkbox" id="impAutoProcess" checked /> Transcribe and generate notes right away</label>
+    <div class="modal-foot"><button class="btn secondary" id="mCancel">Cancel</button><button class="btn primary" id="mOk">${ICON.upload} Import</button></div>`);
   $('#mCancel').onclick = closeModal;
   $('#mOk').onclick = async () => {
     const f = $('#impFile').files && $('#impFile').files[0];
-    if (!f) return toast('请先选择一个音频文件', true);
+    if (!f) return toast('Choose an audio file first', true);
     const btn = $('#mOk');
-    btn.disabled = true; btn.textContent = '导入中…';
+    btn.disabled = true; btn.textContent = 'Importing…';
     try {
-      const b64 = await readFileAsBase64(f);
       const process = $('#impAutoProcess').checked;
       const r = await api('/api/sessions/import', {
-        title: $('#impTitle').value.trim(),
-        filename: f.name,
-        content_base64: b64,
-        process,
+        title: $('#impTitle').value.trim(), filename: f.name, content_base64: await readFileAsBase64(f), process,
       });
       closeModal();
-      S.selId = r.session.id;
-      showView('history');
-      toast(process ? '已导入，正在后台转写与生成纪要…' : '音频已导入');
-      if (process) pollJob(r.session.id, () => loadHistory());
+      toast(process ? 'Imported — transcribing in the background…' : 'Audio imported');
+      await refreshSessions();
+      openMeeting(r.session.id, { tab: process ? 'summary' : 'details' });
+      if (process) watchJob(r.session.id);
     } catch (e) {
       toast(e.message, true);
-      btn.disabled = false; btn.textContent = '开始导入';
+      btn.disabled = false; btn.innerHTML = `${ICON.upload} Import`;
     }
   };
 }
 
-// ---------------------------------------------------------------- 知识库
+// =====================================================================
+// Knowledge
+// =====================================================================
+function showKbTab(tab) {
+  S.kbTab = tab;
+  $$('#kbTabs .tab').forEach((t) => t.classList.toggle('active', t.dataset.kbtab === tab));
+  $$('.kb-pane').forEach((p) => p.classList.toggle('hidden', p.dataset.kbpane !== tab));
+  if (tab === 'search' && !S.kbHits.length && !$('#kbHits').children.length) {
+    $('#kbHits').innerHTML = emptyState('search', 'Search your knowledge', 'Find knowledge pages and original quotes. Click a result to open the source.');
+  }
+}
+
 async function loadWiki() {
   try {
     const w = await api('/api/wiki');
     if (S.view !== 'kb') return;
-    if (!S.wikiStatus || S.wikiStatus.mode !== w.mode) $('#wikiMode').value = w.mode;
-    if (S.wikiStatus?.scope !== w.scope) {
-      S.kbHistory = [];
-      S.kbHits = [];
-      $('#kbChat').replaceChildren();
-      $('#kbHits').replaceChildren();
+    if (!S.wikiStatus || S.wikiStatus.mode !== w.mode || !$('#wikiModeCards input:checked')) {
+      $('#wikiMode').value = w.mode;
+      $$('#wikiModeCards input').forEach((r) => { r.checked = r.value === w.mode; });
+    }
+    if (S.wikiStatus && S.wikiStatus.scope !== w.scope) {
+      S.kbHistory = []; S.kbHits = [];
+      $('#kbChat').replaceChildren(); $('#kbHits').replaceChildren();
+      renderChatWelcome();
     }
     S.wikiStatus = w;
-    $('#wikiStatus').textContent = w.mode === 'off' ? '未启用' :
-      [w.engine, w.busy ? '更新中' : w.meetings + ' 场会议 · ' + (w.materials || 0) + ' 份资料', w.note].filter(Boolean).join(' · ');
+    $('#wikiStatus').textContent = w.mode === 'off' ? 'Indexing is off'
+      : [w.engine, w.busy ? 'Updating…' : `${w.meetings} meeting${w.meetings === 1 ? '' : 's'} · ${w.materials || 0} document${w.materials === 1 ? '' : 's'}`, w.note].filter(Boolean).join(' · ');
     const progress = w.learning;
-    $('#wikiLearning').hidden = !progress;
+    $('#wikiLearning').classList.toggle('hidden', !progress);
     if (progress) {
       const enabled = w.mode === 'learn';
       $('#wikiLearnState').textContent = enabled
-        ? [progress.state, `${progress.completed} / ${progress.total} 份来源`, progress.model].filter(Boolean).join(' · ')
-        : progress.state + '，当前不进行三类归纳';
+        ? [progress.state, `${progress.completed} of ${progress.total} sources`, progress.model].filter(Boolean).join(' · ')
+        : `${progress.state}. Switch to Auto-summarize to extract knowledge.`;
       for (const button of $$('#wikiLearnKinds button')) {
         const kind = button.dataset.kind;
-        const label = {question: '提问方法', case: '问题与解决', person: '人物思路'}[kind];
-        button.textContent = enabled ? `${label} · ${progress.counts[kind]} 条` : label;
+        button.querySelector('span').textContent = enabled ? progress.counts[kind] : '—';
         button.disabled = !enabled || !progress.counts[kind];
-        button.onclick = () => { $('#wikiKind').value = kind; $('#kbSearch').value = ''; kbSearch(); $('#kbSearch').focus(); };
+        button.onclick = () => { $('#wikiKind').value = kind; $('#kbSearch').value = ''; showKbTab('search'); kbSearch(); };
       }
       $('#wikiLearnTime').textContent = progress.last_success
-        ? '最近归纳成功 ' + new Date(progress.last_success * 1000).toLocaleString('zh-CN')
-        : enabled ? '当前范围尚无该模型的成功归纳记录' : '';
+        ? 'Last summarized ' + new Date(progress.last_success * 1000).toLocaleString('en-US')
+        : enabled ? 'No successful summaries for the current scope and model yet.' : '';
     }
     if (w.mode !== 'off') S.wikiTimer = setTimeout(loadWiki, 4000);
   } catch (e) { toast(e.message, true); }
 }
 
+function renderChatWelcome() {
+  const chat = $('#kbChat');
+  if (chat.children.length && !chat.querySelector('.chat-welcome')) return;
+  chat.innerHTML = `<div class="chat-welcome"><div class="cw-ico">${ICON.spark}</div>
+    <h3>Ask your meetings</h3>
+    <p>Answers cite relevant knowledge pages and original quotes, and fall back to your most recent meetings.</p>
+    <div class="suggestions">${['What risks were raised last week?', 'Summarize decisions about the launch', 'Which questions keep coming up?', 'What did we agree on pricing?']
+      .map((q) => `<button class="suggestion" type="button">${q}</button>`).join('')}</div></div>`;
+  $$('#kbChat .suggestion').forEach((b) => (b.onclick = () => { $('#kbQuestion').value = b.textContent; kbAsk(); }));
+}
+
 async function kbSearch() {
   const q = $('#kbSearch').value.trim();
   const kind = $('#wikiKind').value;
-  const scope = S.wikiStatus?.scope;
+  const scope = S.wikiStatus && S.wikiStatus.scope;
   try {
     let hits = [];
-    if (S.wikiStatus?.mode !== 'off') hits = (await api('/api/wiki/search', { query: q, kind })).hits;
-    if (!hits.length && q && !kind && S.wikiStatus?.mode === 'off') hits = (await api('/api/kb/search', { q })).hits;
-    if (scope !== S.wikiStatus?.scope) return;
+    const mode = S.wikiStatus && S.wikiStatus.mode;
+    if (mode !== 'off') hits = (await api('/api/wiki/search', { query: q, kind })).hits;
+    if (!hits.length && q && !kind && mode === 'off') hits = (await api('/api/kb/search', { q })).hits;
+    if (scope !== (S.wikiStatus && S.wikiStatus.scope)) return;
     S.kbHits = hits;
-    $('#kbHits').innerHTML = hits.length ? hits.map(h => `
+    $('#kbHits').innerHTML = hits.length ? hits.map((h) => `
       <article class="kb-hit">
-        ${h.finding ? '<strong>' + esc(h.topic) + '</strong><div>' + esc(h.finding) + '</div>' : ''}
-        ${(h.evidence || [h]).map(r => `<button class="wiki-source" data-id="${esc(r.session_id || h.session_id)}" data-start="${Number(r.start)}">
-          <span class="h">${esc(r.title || h.title)} · ${esc(r.speaker)} · ${r.paragraph ? '段落 ' + Number(r.paragraph) : hms(r.start)}</span>
-          <span>${esc(r.text)}</span></button>`).join('')}
-      </article>`).join('') : '<div class="empty-hint">没有找到相关内容</div>';
-    $$('.wiki-source').forEach(el => (el.onclick = () => {
+        ${h.finding ? `<strong>${esc(h.topic)}</strong><div class="finding">${esc(h.finding)}</div>` : ''}
+        ${(h.evidence || [h]).map((r) => `<button class="wiki-source" data-id="${esc(r.session_id || h.session_id)}" data-start="${Number(r.start)}">
+          <span class="h">${esc(r.title || h.title)} · ${esc(speakerLabel(r.speaker))} · ${r.paragraph ? 'Paragraph ' + Number(r.paragraph) : hms(r.start)}</span>
+          <span class="t">${esc(r.text)}</span></button>`).join('')}
+      </article>`).join('') : emptyState('search', 'No results', mode === 'off' && kind ? 'Turn on indexing in “Sources & indexing” to search knowledge pages.' : 'Try different keywords.');
+    $$('.wiki-source').forEach((el) => (el.onclick = () => {
       if (el.dataset.id.startsWith('material-')) { readMaterial(el.dataset.id); return; }
-      S.selId = el.dataset.id; S.histTab = 'text'; S.histQuery = ''; $('#histSearch').value = '';
-      S.wikiJump = { id: S.selId, start: Number(el.dataset.start) };
-      showView('history');
+      openMeeting(el.dataset.id, { tab: 'transcript', jump: { id: el.dataset.id, start: Number(el.dataset.start) } });
     }));
   } catch (e) { toast(e.message, true); }
 }
@@ -1438,238 +1657,174 @@ async function kbAsk() {
   const q = $('#kbQuestion').value.trim();
   if (!q) return;
   const chat = $('#kbChat');
-  const qEl = document.createElement('div');
-  qEl.className = 'bubble q';
-  qEl.textContent = q;
-  const aEl = document.createElement('div');
-  aEl.className = 'bubble a';
-  aEl.textContent = '思考中…';
-  chat.appendChild(qEl);
-  chat.appendChild(aEl);
+  const w = chat.querySelector('.chat-welcome'); if (w) w.remove();
+  const qEl = document.createElement('div'); qEl.className = 'bubble q'; qEl.textContent = q;
+  const aEl = document.createElement('div'); aEl.className = 'bubble a thinking'; aEl.textContent = 'Thinking…';
+  chat.append(qEl, aEl);
   chat.scrollTop = chat.scrollHeight;
   $('#kbQuestion').value = '';
   const hist = S.kbHistory.slice(-6);
-  const scope = S.wikiStatus?.scope;
+  const scope = S.wikiStatus && S.wikiStatus.scope;
   try {
     const r = await api('/api/kb/ask', { question: q, history: hist, scope });
-    if (S.wikiStatus?.scope !== r.scope) { aEl.textContent = '会议范围已更改，请重新提问'; return; }
+    aEl.classList.remove('thinking');
+    if ((S.wikiStatus && S.wikiStatus.scope) !== r.scope) { aEl.textContent = 'The knowledge scope changed — please ask again.'; return; }
     aEl.textContent = r.text;
     S.kbHistory.push({ role: 'user', content: q }, { role: 'assistant', content: r.text });
   } catch (e) {
-    aEl.textContent = '出错：' + e.message;
+    aEl.classList.remove('thinking');
+    aEl.textContent = 'Error: ' + e.message;
   }
   chat.scrollTop = chat.scrollHeight;
 }
 
-// ---------------------------------------------------------------- 设置
+// =====================================================================
+// Settings
+// =====================================================================
 const SET_TABS = [
-  ['ai', 'AI 模型'],
-  ['voice', '语音与转写'],
-  ['output', '显示与输出'],
-  ['privacy', '数据与应用'],
+  ['ai', 'AI model', 'spark'],
+  ['voice', 'Speech & transcription', 'mic'],
+  ['speakers', 'Speakers', 'users'],
+  ['output', 'Display & notes', 'doc'],
+  ['privacy', 'Data & privacy', 'shield'],
 ];
 
 async function loadSettings() {
-  const r = await api('/api/settings');
-  if (S.view !== 'settings') return;
-  S.settings = r.settings;
-  const d = await api('/api/devices').catch(() => ({loopbacks: [], mics: []}));
-  if (S.view !== 'settings') return;
-  S.devices = { loopbacks: d.loopbacks, mics: d.mics, default_sys: d.default_sys, default_mic: d.default_mic };
-  renderSettings();
+  try {
+    const r = await api('/api/settings');
+    if (S.view !== 'settings') return;
+    S.settings = r.settings;
+    const d = await api('/api/devices').catch(() => ({ loopbacks: [], mics: [] }));
+    if (S.view !== 'settings') return;
+    S.devices = { loopbacks: d.loopbacks, mics: d.mics, default_sys: d.default_sys, default_mic: d.default_mic };
+    renderSettings();
+  } catch (e) { toast(e.message, true); }
+}
+
+const sw = (id, on) => `<label class="switch"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}><span></span></label>`;
+const srow = (label, sub, control, opts = {}) => `<div class="row ${opts.top ? 'top' : ''} ${opts.cls || ''}" ${opts.id ? `id="${opts.id}"` : ''}>
+  <label class="row-label" ${opts.for ? `for="${opts.for}"` : ''}>${label}${sub ? `<small>${sub}</small>` : ''}</label>
+  <div class="row-control ${opts.end ? 'end' : ''}">${control}</div></div>`;
+const panel = (title, sub, rows) => `<section class="card panel"><div class="panel-hd"><h3>${title}</h3>${sub ? `<p>${sub}</p>` : ''}</div>${rows}</section>`;
+const opt = (v, label, cur) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
+
+function modelsHtml(ms) {
+  if (!ms || !ms.items) return '<span class="muted">Unknown</span>';
+  return `<div class="model-list">${ms.items.map((it) => `
+    <div class="model-row"><span>${esc(it.label)}${it.required ? '' : ' <span class="muted sm">optional</span>'}</span>
+      <span class="badge ${it.exists ? 'ok' : (it.required ? 'warn' : '')}">${it.exists ? 'Installed' : 'Missing'}</span></div>`).join('')}</div>`;
 }
 
 function renderSettings() {
   stopSettingsProbe();
   const st = S.settings;
   const nav = $('#settingsNav');
-  if (!nav.children.length) {
-    nav.innerHTML = SET_TABS.map(([key, label]) =>
-      `<button type="button" class="snav" data-stab="${key}">${label}</button>`).join('');
-    nav.onclick = e => {
-      const button = e.target.closest('[data-stab]');
-      if (!button || S.setTab === button.dataset.stab) return;
-      S.setTab = button.dataset.stab;
-      $('.content').scrollTop = 0;
-      renderSettings();
-    };
-  }
-  for (const button of nav.children) {
-    button.setAttribute('aria-pressed', String(button.dataset.stab === S.setTab));
-  }
-  const save = $('#btnSaveSettings');
-  save.hidden = S.setTab === 'privacy';
-  save.onclick = () => saveSettings(false);
-  const main = $('#settingsMain');
-  const sw = (id, on) => `<label class="switch"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}><span></span></label>`;
-  const modelsHtml = (ms) => {
-    if (!ms || !ms.items) return '<div class="muted">未知</div>';
-    return `<div class="model-list">${ms.items.map((it) => `
-      <div class="model-row">
-        <span>${esc(it.label)} <small class="muted">${it.required ? '' : '（可选）'}</small></span>
-        <span class="chip ${it.exists ? 'ok' : (it.required ? 'warn' : '')}">${it.exists ? '已就绪' : '缺失'}</span>
-      </div>`).join('')}</div>`;
+  nav.innerHTML = SET_TABS.map(([key, label, ic]) =>
+    `<button type="button" class="snav" data-stab="${key}" aria-pressed="${key === S.setTab}">${ICON[ic]}${label}</button>`).join('');
+  nav.onclick = (e) => {
+    const b = e.target.closest('[data-stab]');
+    if (!b || S.setTab === b.dataset.stab) return;
+    S.setTab = b.dataset.stab;
+    renderSettings();
   };
+  $('#saveBar').classList.toggle('hidden', S.setTab === 'privacy');
+  $('#btnSaveSettings').onclick = () => saveSettings(false);
+  const main = $('#settingsMain');
 
   if (S.setTab === 'ai') {
-    if (!st.llm.providers) {
-      main.textContent = '请重启 Meeting Copilot 以使用新版 AI 模型设置。';
-      return;
-    }
-    main.innerHTML = `
-      <div class="card panel">
-        <h3>${ICON.spark} 模型连接</h3>
-        <p class="desc">选择服务商，填写模型名称和 API Key，即可用于会议纪要、实时追问和知识库归纳。</p>
-        <div class="row"><label class="row-label" for="sProvider">模型服务商</label>
-          <select id="sProvider">${Object.entries(st.llm.providers).map(([id, p]) =>
-            `<option value="${esc(id)}">${esc(p.label)}</option>`).join('')}</select></div>
-        <div class="row" id="sGatewayRow"><label class="row-label" for="sBaseUrl">网关地址<small>使用兼容 OpenAI 的接口地址</small></label>
-          <input id="sBaseUrl" placeholder="https://gateway.example.com/v1"/></div>
-        <div class="row"><label class="row-label" for="sModel">模型名称</label>
-          <input id="sModel" type="text" autocomplete="off" spellcheck="false" placeholder="输入服务商提供的模型 ID"/></div>
-        <div class="row"><label class="row-label" for="sApiKey">API Key<small id="sKeyTarget"></small></label>
-          <input id="sApiKey" type="password" autocomplete="off"/></div>
-        <div class="row" id="sProxyRow"><label class="row-label" for="sProxy">网络代理<small>按公司网络要求填写</small></label>
-          <input id="sProxy" placeholder="http://host:3128"/></div>
-        <div class="inline llm-actions">
-          <button class="btn outline sm" id="btnTestLLM">测试连接</button>
-          <span class="muted" id="llmState" role="status"></span>
-        </div>
-
-      </div>
-      <div class="card panel">
-        <h3>${ICON.spark} 会议助手</h3>
-        <div class="row"><label class="row-label" for="sLiveIns">实时要点与评审追问<small>开会时默认将近期转写文字发送给此模型</small></label>${sw('sLiveIns', st.llm.live_insights)}</div>
-        <div class="row"><label class="row-label" for="sAutoActions">自动生成待办<small>识别任务、负责人和截止时间</small></label>${sw('sAutoActions', st.llm.auto_actions)}</div>
-        <div class="row"><label class="row-label" for="sAutoIssues">自动识别问题与风险</label>${sw('sAutoIssues', st.llm.auto_issues)}</div>
-        <div class="row"><label class="row-label" for="sCorrect">热词纠错<small>按热词表用 AI 修正同音错字</small></label>${sw('sCorrect', st.llm.correct_terms)}</div>
-        <div class="row"><label class="row-label" for="sCustom">自定义提示词<small>补充纪要的重点或格式要求</small></label>
-          <textarea id="sCustom" rows="3" placeholder="例如：重点关注时间节点和责任人">${esc(st.llm.custom_prompt)}</textarea></div>
-      </div>`;
-    const provider = $('#sProvider'), model = $('#sModel');
-    const message = $('#llmState');
+    if (!st.llm.providers) { main.innerHTML = panel('AI model', 'Restart Meeting Copilot to use the new AI model settings.', ''); return; }
+    const providers = Object.entries(st.llm.providers);
+    main.innerHTML = panel('Model provider', 'Used for meeting notes, the live copilot and knowledge summarization.',
+      srow('Provider', 'Pick a hosted provider or your company gateway.', `
+        <div style="width:100%"><div class="provider-grid" id="providerGrid">${providers.map(([id, p]) =>
+          `<button type="button" class="provider" data-pv="${esc(id)}"><span class="pv-ico">${esc(initials(p.label))}</span><span>${esc(p.label)}</span></button>`).join('')}</div>
+        <select id="sProvider" class="hidden">${providers.map(([id, p]) => opt(id, p.label, st.llm.provider)).join('')}</select></div>`, { top: true, cls: 'stack' }) +
+      srow('Gateway URL', 'OpenAI-compatible endpoint.', '<input id="sBaseUrl" class="input" placeholder="https://gateway.example.com/v1"/>', { id: 'sGatewayRow', for: 'sBaseUrl' }) +
+      srow('Model', 'The model ID from your provider.', '<input id="sModel" class="input" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. gpt-4.1-mini"/>', { for: 'sModel' }) +
+      srow('API key', '<span id="sKeyTarget"></span>', '<input id="sApiKey" class="input" type="password" autocomplete="off"/>', { for: 'sApiKey' }) +
+      srow('Network proxy', 'Only if your network requires one.', '<input id="sProxy" class="input" placeholder="http://host:3128"/>', { id: 'sProxyRow', for: 'sProxy' }) +
+      srow('Connection', '', `<button class="btn secondary sm" id="btnTestLLM" type="button">${ICON.bolt} Test connection</button><span class="test-state" id="llmState" role="status"></span>`)) +
+      panel('Meeting assistant', 'Control what the AI does during and after meetings.',
+        srow('Live highlights & copilot', 'Sends recent transcript text to this model during meetings.', sw('sLiveIns', st.llm.live_insights), { end: true, for: 'sLiveIns' }) +
+        srow('Extract action items', 'Identify tasks, owners and due dates.', sw('sAutoActions', st.llm.auto_actions), { end: true, for: 'sAutoActions' }) +
+        srow('Flag risks & issues', 'Surface open questions and risks.', sw('sAutoIssues', st.llm.auto_issues), { end: true, for: 'sAutoIssues' }) +
+        srow('Hot-word correction', 'Use AI to fix homophones based on your hot-word list.', sw('sCorrect', st.llm.correct_terms), { end: true, for: 'sCorrect' }) +
+        srow('Custom instructions', 'Extra guidance for meeting notes.', `<textarea id="sCustom" class="input" rows="3" placeholder="e.g. Emphasize deadlines and owners">${esc(st.llm.custom_prompt)}</textarea>`, { top: true, for: 'sCustom' }));
+    const provider = $('#sProvider'), model = $('#sModel'), message = $('#llmState');
     let revision = 0;
     const selectProvider = () => {
       const p = st.llm.providers[provider.value];
+      $$('#providerGrid .provider').forEach((b) => b.classList.toggle('active', b.dataset.pv === provider.value));
       $('#sGatewayRow').classList.toggle('hidden', provider.value !== 'custom');
       $('#sProxyRow').classList.toggle('hidden', provider.value !== 'custom');
       $('#sBaseUrl').value = p.base_url;
       $('#sProxy').value = p.proxy;
-      $('#sProxy').placeholder = p.has_proxy && !p.proxy ? '已配置代理，留空沿用' : 'http://host:3128';
+      $('#sProxy').placeholder = p.has_proxy && !p.proxy ? 'Configured — leave blank to keep' : 'http://host:3128';
       $('#sApiKey').value = '';
-      $('#sKeyTarget').textContent = provider.value === 'custom' ? '由网关管理员提供' : '官方接口 · ' + new URL(p.base_url).hostname;
-      $('#sApiKey').placeholder = p.has_key ? '已配置，留空沿用' : '输入此接口的 API Key';
+      let host = '';
+      try { host = new URL(p.base_url).hostname; } catch (e) { /* custom */ }
+      $('#sKeyTarget').textContent = provider.value === 'custom' ? 'Provided by your gateway administrator.' : host ? `Official endpoint · ${host}` : '';
+      $('#sApiKey').placeholder = p.has_key ? 'Configured — leave blank to keep' : 'Paste the API key for this provider';
       model.value = p.model || '';
-      message.textContent = '';
+      message.textContent = ''; message.className = 'test-state';
       revision++;
     };
     provider.value = st.llm.provider;
     selectProvider();
-    provider.onchange = selectProvider;
+    $$('#providerGrid .provider').forEach((b) => (b.onclick = () => { provider.value = b.dataset.pv; selectProvider(); }));
     for (const input of [model, $('#sApiKey'), $('#sBaseUrl'), $('#sProxy')]) {
       input.addEventListener('input', () => { revision++; message.textContent = ''; });
     }
     $('#btnTestLLM').onclick = async () => {
-      if (!model.value.trim()) {
-        message.textContent = '请先填写模型名称';
-        model.focus();
-        return;
-      }
+      if (!model.value.trim()) { message.textContent = 'Enter a model name first'; message.className = 'test-state err'; model.focus(); return; }
       const ticket = ++revision;
-      message.textContent = '正在测试连接…';
+      message.textContent = 'Testing…'; message.className = 'test-state';
       try {
-        const draft = llmDraft();
-        const r = await api('/api/llm/test', draft);
+        const r = await api('/api/llm/test', llmDraft());
         if (ticket !== revision) return;
-        message.textContent = `连接成功 · ${r.seconds}s`;
-      } catch (e) { if (ticket === revision) message.textContent = e.message; }
+        message.textContent = `Connected · ${r.seconds}s`; message.className = 'test-state ok';
+      } catch (e) { if (ticket === revision) { message.textContent = e.message; message.className = 'test-state err'; } }
     };
   } else if (S.setTab === 'voice') {
-    main.innerHTML = `
-      <div class="card panel">
-        <h3>${ICON.mic} 语音与转写</h3>
-        <p class="desc">录音设备、识别引擎和热词。改完点"保存设置"，下一场会议生效。</p>
-        <div class="row"><label class="row-label" for="sSysDev">系统声音（远端）<small>一般选默认扬声器的回环设备</small></label>
-          <select id="sSysDev">${S.devices.loopbacks.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}</select></div>
-        <div class="row"><label class="row-label" for="sMicDev">麦克风（你）<small>说话时右边电平条应该跳动</small></label>
-          <div><select id="sMicDev">${S.devices.mics.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}</select>
-          <div class="meter" style="margin-top:10px"><div class="meter-fill" id="sMicMeter"></div></div></div></div>
-        <div class="row"><label for="sLiveBackend" class="row-label">实时转写引擎</label>
-          <select id="sLiveBackend">
-            <option value="qwen3-asr-0.6b" ${st.realtime.backend === 'qwen3-asr-0.6b' ? 'selected' : ''}>千问 Qwen3-ASR-0.6B</option>
-            <option value="sensevoice" ${st.realtime.backend === 'sensevoice' ? 'selected' : ''}>SenseVoice</option>
-            <option value="whisper" ${st.realtime.backend === 'whisper' ? 'selected' : ''}>Whisper（英文及多语言，首次使用会下载模型）</option>
-            <option value="paraformer" ${st.realtime.backend === 'paraformer' ? 'selected' : ''}>Paraformer（中文）</option>
-          </select></div>
-        <div class="row"><label class="row-label" for="sBackend">会后本地转写引擎</label>
-          <select id="sBackend">
-            <option value="sensevoice" ${st.asr.backend === 'sensevoice' ? 'selected' : ''}>SenseVoice（中文推荐，中英混说）</option>
-            <option value="paraformer" ${st.asr.backend === 'paraformer' ? 'selected' : ''}>Paraformer（纯中文）</option>
-            <option value="whisper" ${st.asr.backend === 'whisper' ? 'selected' : ''}>Whisper large-v3-turbo（英文更强，慢）</option>
-          </select></div>
-        <div class="row"><label class="row-label" for="sLang">识别语言</label>
-          <select id="sLang">
-            <option value="auto" ${st.asr.language === 'auto' ? 'selected' : ''}>自动（中文会议推荐）</option>
-            <option value="zh" ${st.asr.language === 'zh' ? 'selected' : ''}>中文（普通话）</option>
-            <option value="en" ${st.asr.language === 'en' ? 'selected' : ''}>English</option>
-          </select></div>
-        <div class="row"><label class="row-label" for="sRealtime">实时转写</label>${sw('sRealtime', st.realtime.enabled)}</div>
-        <div class="row"><label class="row-label" for="sRefinement">会后精修<small>选择 GPT 后，录音结束、导入或重新转写时，将发言音频片段发送给 OpenAI，按 API 用量计费。失败时保留本地文字稿。</small></label>
-          <select id="sRefinement" aria-label="会后精修方式">
-            <option value="local">仅使用本地模型</option>
-            <option value="gpt" ${st.asr.cloud_refine === undefined ? 'disabled' : ''} ${st.asr.cloud_refine ? 'selected' : ''}>GPT Transcribe（${st.asr.cloud_refine === undefined ? '重启应用后可用' : '云端'}）</option>
-          </select></div>
-        <div id="transcriptionKeyRow" class="row${st.asr.cloud_refine ? '' : ' hidden'}"><label for="sTranscriptionKey" class="row-label">OpenAI API Key<small>输入的密钥仅在本次运行有效。长期使用可设置环境变量 OPENAI_API_KEY。</small></label>
-          <input type="password" autocomplete="off" id="sTranscriptionKey" placeholder="${st.asr.has_transcription_key ? '已配置，留空可沿用' : '输入 OpenAI API Key'}"></div>
-        <div class="row"><div class="row-label">热词 / 行业黑话<small>千问实时转写参考这些词，会后可用 AI 纠错</small></div>
-          <div><div class="hotwords-box" id="hwBox"></div>
-            <div class="inline" style="margin-top:8px"><input id="hwInput" placeholder="输入一个词，回车添加"/>
-              <button class="btn ghost sm" id="hwAdd">添加</button></div></div></div>
-        <div class="row"><div class="row-label">本地模型状态<small>缺失时在终端运行 python setup_models.py</small></div>
-          <div><div id="settingsModels">${modelsHtml(st.info && st.info.models)}</div>
-            <button class="btn ghost sm" id="btnRecheckModels" style="margin-top:8px">重新检查模型</button></div></div>
-        <div class="row"><label class="row-label" for="sRate">录音采样率</label>
-          <select id="sRate"><option value="48000" ${st.audio.sample_rate == 48000 ? 'selected' : ''}>48 kHz（推荐）</option>
-            <option value="44100" ${st.audio.sample_rate == 44100 ? 'selected' : ''}>44.1 kHz</option></select></div>
-      </div>
-      <details class="card panel settings-detail"><summary>说话人识别</summary>
-        <p class="desc">声纹模型自动区分远端发言人；你的麦克风默认标成固定名字。</p>
-        <div class="row"><label class="row-label" for="sMicLabel">我的名字<small>麦克风这一路的显示名</small></label>
-          <input id="sMicLabel" value="${esc(st.speakers.mic_label)}"/></div>
-        <div class="row"><label class="row-label" for="sRemotePrefix">远端前缀<small>远端发言人依次叫 前缀A / 前缀B…</small></label>
-          <input id="sRemotePrefix" value="${esc(st.speakers.remote_prefix)}"/></div>
-        <div class="row"><label class="row-label" for="sSpkThr">区分阈值<small>越大越容易拆成不同的人</small></label>
-          <div class="range-row"><span class="muted">宽松</span>
-            <input type="range" id="sSpkThr" min="0.3" max="0.8" step="0.05" value="${st.realtime.speaker_threshold}"/>
-            <span class="muted">严格</span><b id="sSpkThrV">${st.realtime.speaker_threshold}</b></div></div>
-        <div class="row"><label class="row-label" for="sDiarMic">麦克风也做声纹区分<small>开启后你自己也会被拆成多个说话人</small></label>${sw('sDiarMic', st.diarization.diarize_mic)}</div>
-      </details>
-      <details class="card panel settings-detail"><summary>识别性能</summary>
-        <div class="row"><label class="row-label" for="sThreads">识别线程数<small>CPU 线程，越大越快但更占资源</small></label>
-          <input id="sThreads" type="number" min="2" max="32" value="${st.asr.cpu_threads}"/></div>
-        <div class="row"><label class="row-label" for="sMaxSeg">最长单段识别时长<small>超过会强制切段</small></label>
-          <input id="sMaxSeg" type="number" min="4" max="20" value="${st.realtime.max_segment_seconds}"/> 秒</div>
-      </details>
-      <details class="card panel settings-detail"><summary>会议软件录音说明</summary>
-        <p class="desc">当前版本通过系统声音回环抓远端声音，不直接连接会议软件。</p>
-        <div class="row"><div class="row-label">Microsoft Teams<small>录 Teams 会议时选"Realtek HD Audio 2nd output"这类回环设备</small></div>
-          <span class="chip">系统声音回环</span></div>
-        <div class="row"><div class="row-label">腾讯会议 / Zoom<small>同理，只要声音从扬声器放出来就能录到</small></div>
-          <span class="chip">系统声音回环</span></div>
-        <div class="row"><div class="row-label">蓝牙耳机<small>部分蓝牙耳机麦克风在系统里不显示，需要在 Windows 声音设置里启用</small></div>
-          <span class="chip warn">需手动确认</span></div>
-      </details>`;
+    const rt = st.realtime.backend;
+    main.innerHTML = panel('Audio devices', 'Defaults for new meetings. You can still change them on Home.',
+      srow('Microphone', 'The level bar should move when you speak.', `<div style="width:100%;max-width:440px">
+        <select id="sMicDev" class="input">${S.devices.mics.map((d) => opt(d.id, d.name)).join('') || '<option value="">No microphone found</option>'}</select>
+        <div class="meter"><div class="meter-fill" id="sMicMeter"></div></div></div>`, { for: 'sMicDev' }) +
+      srow('System audio', 'Usually the loopback of your default speakers.', `<select id="sSysDev" class="input">${S.devices.loopbacks.map((d) => opt(d.id, d.name)).join('') || '<option value="">No loopback device</option>'}</select>`, { for: 'sSysDev' }) +
+      srow('Sample rate', '', `<select id="sRate" class="input">${opt(48000, '48 kHz (recommended)', st.audio.sample_rate)}${opt(44100, '44.1 kHz', st.audio.sample_rate)}</select>`, { for: 'sRate' })) +
+      panel('Recognition', 'Choose the speech engines used during and after meetings.',
+        srow('Live transcription', 'Show captions while recording.', sw('sRealtime', st.realtime.enabled), { end: true, for: 'sRealtime' }) +
+        srow('Live engine', 'Runs locally while the meeting is in progress.', `<select id="sLiveBackend" class="input">
+          ${opt('qwen3-asr-0.6b', 'Qwen3-ASR 0.6B', rt)}${opt('sensevoice', 'SenseVoice', rt)}
+          ${opt('whisper', 'Whisper — English & multilingual (downloads on first use)', rt)}${opt('paraformer', 'Paraformer — Chinese', rt)}</select>`, { for: 'sLiveBackend' }) +
+        srow('Post-meeting engine', 'Re-transcribes the full recording for accuracy.', `<select id="sBackend" class="input">
+          ${opt('sensevoice', 'SenseVoice — recommended for Chinese & mixed speech', st.asr.backend)}
+          ${opt('paraformer', 'Paraformer — Chinese only', st.asr.backend)}
+          ${opt('whisper', 'Whisper large-v3-turbo — strongest for English, slower', st.asr.backend)}</select>`, { for: 'sBackend' }) +
+        srow('Language', '', `<select id="sLang" class="input">${opt('auto', 'Auto-detect', st.asr.language)}${opt('zh', 'Chinese (Mandarin)', st.asr.language)}${opt('en', 'English', st.asr.language)}</select>`, { for: 'sLang' }) +
+        srow('Cloud refinement', 'GPT Transcribe sends speech segments to OpenAI after the meeting (billed per use). The local transcript is kept if it fails.', `<select id="sRefinement" class="input">
+          <option value="local">Local models only</option>
+          <option value="gpt" ${st.asr.cloud_refine === undefined ? 'disabled' : ''} ${st.asr.cloud_refine ? 'selected' : ''}>GPT Transcribe (${st.asr.cloud_refine === undefined ? 'restart required' : 'cloud'})</option></select>`, { top: true, for: 'sRefinement' }) +
+        srow('OpenAI API key', 'Kept for this session only. For permanent use set OPENAI_API_KEY.', `<input type="password" class="input" autocomplete="off" id="sTranscriptionKey" placeholder="${st.asr.has_transcription_key ? 'Configured — leave blank to keep' : 'sk-…'}">`, { id: 'transcriptionKeyRow', cls: st.asr.cloud_refine ? '' : 'hidden', for: 'sTranscriptionKey' }) +
+        srow('Hot words', 'Product names, jargon and people. Used by Qwen live recognition and AI correction.', `<div style="width:100%;max-width:520px">
+          <div class="hotwords-box" id="hwBox"></div>
+          <div class="inline-form" style="margin-top:8px"><input id="hwInput" class="input sm" placeholder="Type a word and press Enter"/><button class="btn secondary sm" id="hwAdd" type="button">Add</button></div></div>`, { top: true })) +
+      panel('Local models', 'Speech and speaker models stored on this device.',
+        srow('Status', 'Missing models? Run <span class="mono">python setup_models.py</span>.', `<div style="width:100%"><div id="settingsModels">${modelsHtml(st.info && st.info.models)}</div>
+          <button class="btn secondary sm" id="btnRecheckModels" type="button" style="margin-top:10px">${ICON.refresh} Check again</button></div>`, { top: true }) +
+        srow('CPU threads', 'More threads are faster but use more resources.', `<input id="sThreads" class="input" type="number" min="2" max="32" value="${esc(st.asr.cpu_threads)}" style="max-width:120px"/>`, { for: 'sThreads' }) +
+        srow('Max segment length', 'Longer segments are split automatically.', `<input id="sMaxSeg" class="input" type="number" min="4" max="20" value="${esc(st.realtime.max_segment_seconds)}" style="max-width:120px"/><span class="muted sm">seconds</span>`, { for: 'sMaxSeg' }));
     for (const [select, stored, fallback] of [[$('#sSysDev'), 'dev_sys', S.devices.default_sys], [$('#sMicDev'), 'dev_mic', S.devices.default_mic]]) {
       const saved = localStorage.getItem(stored);
-      if (saved && [...select.options].some(o => o.value === saved)) select.value = saved;
+      if (saved && [...select.options].some((o) => o.value === saved)) select.value = saved;
       else if (fallback) select.value = fallback;
     }
-    $('#sRefinement').onchange = e => $('#transcriptionKeyRow').classList.toggle('hidden', e.target.value !== 'gpt');
+    $('#sRefinement').onchange = (e) => $('#transcriptionKeyRow').classList.toggle('hidden', e.target.value !== 'gpt');
     S.hotwords = (st.hotwords || []).slice();
     const drawHw = () => {
-      $('#hwBox').innerHTML = S.hotwords.map((w, i) =>
-        `<span class="hw">${esc(w)}<button data-i="${i}">×</button></span>`).join('') ||
-        '<span class="muted">还没有热词</span>';
+      $('#hwBox').innerHTML = S.hotwords.map((w, i) => `<span class="hw">${esc(w)}<button data-i="${i}" type="button" title="Remove">×</button></span>`).join('') ||
+        '<span class="muted sm" style="padding:4px">No hot words yet</span>';
       $$('#hwBox button').forEach((b) => (b.onclick = () => { S.hotwords.splice(Number(b.dataset.i), 1); drawHw(); }));
     };
     drawHw();
@@ -1686,8 +1841,8 @@ function renderSettings() {
         S.models = r.models;
         if (S.settings && S.settings.info) S.settings.info.models = r.models;
         $('#settingsModels').innerHTML = modelsHtml(r.models);
-        renderModelBanner();
-        toast(r.models.ready ? '所需模型已全部就绪' : '仍有模型缺失');
+        renderModelBanner(); renderSystemCard();
+        toast(r.models.ready ? 'All required models are installed' : 'Some models are still missing', !r.models.ready);
       } catch (e) { toast(e.message, true); }
     };
     const probeMic = async () => {
@@ -1706,53 +1861,43 @@ function renderSettings() {
     };
     probeMic();
     $('#sMicDev').onchange = probeMic;
+  } else if (S.setTab === 'speakers') {
+    main.innerHTML = panel('Speaker identification', 'Remote speakers are separated by voiceprint. Your microphone gets a fixed name.',
+      srow('Your name', 'Shown for the microphone track.', `<input id="sMicLabel" class="input" value="${esc(st.speakers.mic_label)}"/>`, { for: 'sMicLabel' }) +
+      srow('Remote speaker prefix', 'Remote speakers are named prefix A, prefix B, …', `<input id="sRemotePrefix" class="input" value="${esc(st.speakers.remote_prefix)}"/>`, { for: 'sRemotePrefix' }) +
+      srow('Separation threshold', 'Higher values split voices into more speakers.', `<div class="range-row"><span>Loose</span>
+        <input type="range" id="sSpkThr" min="0.3" max="0.8" step="0.05" value="${esc(st.realtime.speaker_threshold)}"/><span>Strict</span><b id="sSpkThrV">${esc(st.realtime.speaker_threshold)}</b></div>`, { for: 'sSpkThr' }) +
+      srow('Separate voices on the microphone', 'Turn on when several people share one microphone.', sw('sDiarMic', st.diarization.diarize_mic), { end: true, for: 'sDiarMic' })) +
+      panel('Recording meeting apps', 'Remote audio is captured from the system output — no meeting-app integration is needed.',
+        srow('Microsoft Teams', 'Pick the loopback of the output device Teams plays to.', '<span class="badge">System loopback</span>', { end: true }) +
+        srow('Zoom · Tencent Meeting · Google Meet', 'Anything you can hear through your speakers can be recorded.', '<span class="badge">System loopback</span>', { end: true }) +
+        srow('Bluetooth headsets', 'Some headset microphones must be enabled in your OS sound settings first.', '<span class="badge warn">Check manually</span>', { end: true }));
     $('#sSpkThr').oninput = (e) => { $('#sSpkThrV').textContent = e.target.value; };
   } else if (S.setTab === 'output') {
-    main.innerHTML = `
-      <div class="card panel">
-        <h3>${ICON.cc} 实时显示与字幕</h3>
-        <div class="row"><label class="row-label" for="sSubtitle">显示字幕</label>${sw('sSubtitle', st.ui.subtitle !== false)}</div>
-        <div class="row"><label class="row-label" for="sFont">正文字号</label>
-          <div class="range-row"><span class="muted">小</span>
-            <input type="range" id="sFont" min="13" max="20" step="1" value="${st.ui.font_size || 15}"/>
-            <span class="muted">大</span><b id="sFontV">${st.ui.font_size || 15}</b></div></div>
-      </div>
-      <div class="card panel">
-        <h3>${ICON.doc} 会议纪要与输出</h3>
-        <div class="row"><label class="row-label" for="sOutDir">保存目录<small>相对项目目录，或填绝对路径</small></label>
-          <input id="sOutDir" value="${esc(st.audio.output_dir)}"/></div>
-        <div class="row"><label class="row-label" for="sDetail">总结详细程度</label>
-          <div class="range-row"><span class="muted">简洁</span>
-            <input type="range" id="sDetail" min="0" max="2" step="1"
-              value="${['concise', 'standard', 'detailed'].indexOf(st.llm.detail)}"/>
-            <span class="muted">详细</span></div></div>
-        <div class="row"><label class="row-label" for="sOutLang">输出语言</label>
-          <select id="sOutLang">
-            <option value="auto" ${st.llm.output_language === 'auto' ? 'selected' : ''}>跟随转写语言</option>
-            <option value="zh" ${st.llm.output_language === 'zh' ? 'selected' : ''}>简体中文</option>
-            <option value="en" ${st.llm.output_language === 'en' ? 'selected' : ''}>English</option>
-          </select></div>
-        <div class="row"><label class="row-label" for="sAutoSum">会后自动生成纪要</label>${sw('sAutoSum', st.ui.auto_summary !== false)}</div>
-      </div>`;
-    $('#sFont').oninput = (e) => { $('#sFontV').textContent = e.target.value; };
+    main.innerHTML = panel('Live display', '',
+      srow('Captions', 'Show the latest line over the live transcript.', sw('sSubtitle', st.ui.subtitle !== false), { end: true, for: 'sSubtitle' }) +
+      srow('Transcript text size', '', `<div class="range-row"><span>Small</span>
+        <input type="range" id="sFont" min="13" max="20" step="1" value="${esc(st.ui.font_size || 15)}"/><span>Large</span><b id="sFontV">${esc(st.ui.font_size || 15)}</b></div>`, { for: 'sFont' })) +
+      panel('Meeting notes', '',
+        srow('Generate notes automatically', 'Create notes as soon as a meeting ends.', sw('sAutoSum', st.ui.auto_summary !== false), { end: true, for: 'sAutoSum' }) +
+        srow('Level of detail', '', `<div class="range-row"><span>Concise</span>
+          <input type="range" id="sDetail" min="0" max="2" step="1" value="${Math.max(0, ['concise', 'standard', 'detailed'].indexOf(st.llm.detail))}"/><span>Detailed</span></div>`, { for: 'sDetail' }) +
+        srow('Notes language', '', `<select id="sOutLang" class="input">${opt('auto', 'Match the transcript', st.llm.output_language)}${opt('en', 'English', st.llm.output_language)}${opt('zh', 'Simplified Chinese', st.llm.output_language)}</select>`, { for: 'sOutLang' }) +
+        srow('Storage folder', 'Relative to the app folder, or an absolute path.', `<input id="sOutDir" class="input mono" value="${esc(st.audio.output_dir)}"/>`, { for: 'sOutDir' }));
+    $('#sFont').oninput = (e) => { $('#sFontV').textContent = e.target.value; document.documentElement.style.setProperty('--utt-font', e.target.value + 'px'); };
   } else if (S.setTab === 'privacy') {
-    main.innerHTML = `
-      <div class="card panel">
-        <h3>${ICON.shield} 数据与隐私</h3>
-        <p class="desc">录音和实时字幕保存在本机。启用 GPT 会后精修会将发言音频发送给 OpenAI。AI 纪要和实时要点会将文字发给配置的网关。</p>
-        <div class="row"><div class="row-label">语音处理</div><span class="chip">${st.asr.cloud_refine ? '本地实时识别 · OpenAI 会后精修' : '本地识别与说话人分离'}</span></div>
-        <div class="row"><div class="row-label">文字处理网关</div><span class="chip">${esc(st.llm.base_url || '未配置')}</span></div>
-        <div class="row"><div class="row-label">录音文件位置</div><dd style="word-break:break-all">${esc(st.info.output_dir_abs)}</dd></div>
-        <div class="row"><div class="row-label">删除会议<small>在"会议记录"里删除，会移到 recordings/.trash</small></div>
-          <span class="muted">共 ${st.info.session_count} 场会议</span></div>
-      </div>
-      <details class="card panel settings-detail"><summary>关于 Meeting Copilot</summary>
-        <div class="row"><div class="row-label">版本</div><span>会议实时转写 1.0（本地界面）</span></div>
-        <div class="row"><div class="row-label">识别引擎</div><span>${esc(st.realtime.backend || st.asr.backend)}</span></div>
-        <div class="row"><div class="row-label">说话人分离</div><span>pyannote-segmentation-3.0 + 3D-Speaker eres2net</span></div>
-        <div class="row"><div class="row-label">模型占用</div><span>${st.info.models_size_gb} GB</span></div>
-        <div class="row"><div class="row-label">Python</div><span>${esc(st.info.python)}</span></div>
-      </details>`;
+    main.innerHTML = panel('Data & privacy', 'Recordings and live captions stay on this device.',
+      srow('Speech processing', '', `<span class="badge ${st.asr.cloud_refine ? 'warn' : 'ok'}">${st.asr.cloud_refine ? 'Local live recognition · OpenAI refinement' : 'Local recognition & speaker separation'}</span>`) +
+      srow('Text processing', 'Notes and live highlights send transcript text to this endpoint.', `<span class="mono sm" style="overflow-wrap:anywhere">${esc(st.llm.base_url || 'Not configured')}</span>`, { top: true }) +
+      srow('Recordings folder', '', `<span class="mono sm" style="overflow-wrap:anywhere">${esc(st.info.output_dir_abs)}</span>`, { top: true }) +
+      srow('Stored meetings', 'Deleted meetings go to recordings/.trash.', `<span>${st.info.session_count} meetings · ${st.info.trash_count || 0} in trash</span>`)) +
+      panel('About', '',
+        srow('Version', '', '<span>Carbon to Silicon · Meeting Copilot 1.2</span>') +
+        srow('Live engine', '', `<span>${esc(ENGINE_LABEL[st.realtime.backend] || st.realtime.backend || st.asr.backend)}</span>`) +
+        srow('Speaker separation', '', '<span>pyannote-segmentation-3.0 + 3D-Speaker ERES2Net</span>') +
+        srow('Models on disk', '', `<span>${st.info.models_size_gb} GB</span>`) +
+        srow('Python', '', `<span class="mono">${esc(st.info.python)}</span>`) +
+        srow('Platform', '', `<span class="mono">${esc(st.info.platform || S.platform)}</span>`));
   }
 }
 
@@ -1773,55 +1918,46 @@ async function saveSettings(silent) {
   const chk = (id) => { const e = $('#' + id); return e ? e.checked : undefined; };
   if ($('#sModel')) {
     patch.llm = {
-      ...llmDraft(),
-      custom_prompt: val('sCustom'),
+      ...llmDraft(), custom_prompt: val('sCustom'),
       live_insights: chk('sLiveIns'), auto_actions: chk('sAutoActions'),
       auto_issues: chk('sAutoIssues'), correct_terms: chk('sCorrect'),
     };
   }
   if ($('#sBackend')) {
-    patch.asr = { backend: val('sBackend'), language: val('sLang') };
+    patch.asr = { backend: val('sBackend'), language: val('sLang'), cpu_threads: Number(val('sThreads')) };
     patch.asr.cloud_refine = val('sRefinement') === 'gpt';
     if (patch.asr.cloud_refine && val('sTranscriptionKey')) patch.asr.session_key = val('sTranscriptionKey');
-    patch.realtime = { enabled: chk('sRealtime'), backend: val('sLiveBackend') };
+    patch.realtime = { enabled: chk('sRealtime'), backend: val('sLiveBackend'), max_segment_seconds: Number(val('sMaxSeg')) };
+    patch.audio = { sample_rate: Number(val('sRate')) };
     patch.hotwords = S.hotwords || [];
-    S.devices.default_sys = val('sSysDev');
-    S.devices.default_mic = val('sMicDev');
-    localStorage.setItem('dev_sys', val('sSysDev') || '');
-    localStorage.setItem('dev_mic', val('sMicDev') || '');
+    if (val('sSysDev')) { S.devices.default_sys = val('sSysDev'); localStorage.setItem('dev_sys', val('sSysDev')); }
+    if (val('sMicDev')) { S.devices.default_mic = val('sMicDev'); localStorage.setItem('dev_mic', val('sMicDev')); }
   }
   if ($('#sMicLabel')) {
     patch.speakers = { mic_label: val('sMicLabel'), remote_prefix: val('sRemotePrefix') };
     patch.realtime = Object.assign(patch.realtime || {}, { speaker_threshold: Number(val('sSpkThr')) });
     patch.diarization = { diarize_mic: chk('sDiarMic') };
   }
-  if ($('#sFont')) patch.ui = { subtitle: chk('sSubtitle'), font_size: Number(val('sFont')) };
-  if ($('#sOutDir')) {
+  if ($('#sFont')) {
+    patch.ui = { subtitle: chk('sSubtitle'), font_size: Number(val('sFont')), auto_summary: chk('sAutoSum') };
     patch.llm = { detail: ['concise', 'standard', 'detailed'][Number(val('sDetail'))], output_language: val('sOutLang') };
     patch.audio = { output_dir: val('sOutDir') };
-    patch.ui = Object.assign(patch.ui || {}, { auto_summary: chk('sAutoSum') });
-  }
-  if ($('#sRate')) patch.audio = { sample_rate: Number(val('sRate')) };
-  if ($('#sThreads')) {
-    patch.asr = Object.assign(patch.asr || {}, { cpu_threads: Number(val('sThreads')) });
-    patch.realtime = Object.assign(patch.realtime || {}, { max_segment_seconds: Number(val('sMaxSeg')) });
   }
   try {
     const r = await api('/api/settings', { settings: patch });
     S.settings = r.settings;
-    if (!S.live) renderLive();
     S.ui = r.settings.ui || S.ui;
     S.asr = r.settings.asr || S.asr;
+    S.realtimeBackend = (r.settings.realtime && r.settings.realtime.backend) || S.realtimeBackend;
+    S.llm = { enabled: !!r.settings.llm.enabled, model: r.settings.llm.model, live_insights: r.settings.llm.live_insights };
     S.subtitle = S.ui.subtitle !== false;
     document.body.classList.toggle('no-subtitle', !S.subtitle);
-    if (r.settings.info && r.settings.info.models) {
-      S.models = r.settings.info.models;
-      renderModelBanner();
-    }
+    if (r.settings.info && r.settings.info.models) { S.models = r.settings.info.models; renderModelBanner(); }
     applyFont();
-    if (!silent) { toast('设置已保存'); renderSettings(); }
+    renderSystemCard();
+    if (!silent) { toast('Settings saved'); renderSettings(); }
     return true;
-  } catch (e) { toast('保存失败：' + e.message, true); return false; }
+  } catch (e) { toast('Couldn’t save: ' + e.message, true); return false; }
 }
 
 function applyFont() {
@@ -1829,76 +1965,206 @@ function applyFont() {
   document.documentElement.style.setProperty('--utt-font', fs + 'px');
 }
 
-// ---------------------------------------------------------------- 弹窗
-function openModal(html) {
-  $('#modalRoot').innerHTML = `<div class="modal-mask"><div class="modal">${html}</div></div>`;
-  $('.modal-mask').onclick = (e) => { if (e.target.classList.contains('modal-mask')) closeModal(); };
+// =====================================================================
+// Modal, confirm, menu, command palette
+// =====================================================================
+function openModal(html, size) {
+  closeMenu();
+  $('#modalRoot').innerHTML = `<div class="modal-mask"><div class="modal ${size || ''}" role="dialog" aria-modal="true">${html}</div></div>`;
+  $('.modal-mask').onmousedown = (e) => { if (e.target.classList.contains('modal-mask')) closeModal(); };
 }
 function closeModal() { $('#modalRoot').innerHTML = ''; }
 
-// ---------------------------------------------------------------- 启动
+function confirmDialog({ title, body, okText = 'Confirm', danger = false }) {
+  return new Promise((resolve) => {
+    openModal(`<h3>${esc(title)}</h3><p class="modal-sub">${esc(body)}</p>
+      <div class="modal-foot"><button class="btn secondary" id="cfNo">Cancel</button>
+      <button class="btn ${danger ? 'danger' : 'primary'}" id="cfYes">${esc(okText)}</button></div>`);
+    $('#cfNo').onclick = () => { closeModal(); resolve(false); };
+    $('#cfYes').onclick = () => { closeModal(); resolve(true); };
+    $('#cfYes').focus();
+  });
+}
+
+function openMenu(anchor, items) {
+  closeMenu();
+  const root = $('#menuRoot');
+  root.innerHTML = `<div class="menu" role="menu">${items.map((it, i) => it.sep ? '<hr>' :
+    `<button type="button" data-i="${i}" class="${it.danger ? 'danger' : ''}" ${it.disabled ? 'disabled style="opacity:.45;cursor:not-allowed"' : ''}>${ICON[it.icon] || ''}${esc(it.label)}</button>`).join('')}</div>`;
+  const menu = root.firstElementChild;
+  const r = anchor.getBoundingClientRect();
+  const w = Math.max(220, menu.offsetWidth);
+  menu.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w)) + 'px';
+  const h = menu.offsetHeight;
+  menu.style.top = (r.bottom + 6 + h > window.innerHeight ? r.top - h - 6 : r.bottom + 6) + 'px';
+  $$('button[data-i]', menu).forEach((b) => (b.onclick = () => {
+    const it = items[Number(b.dataset.i)];
+    if (it.disabled) return;
+    closeMenu(); it.onClick && it.onClick();
+  }));
+  setTimeout(() => document.addEventListener('mousedown', menuOutside), 0);
+}
+function menuOutside(e) { if (!e.target.closest('.menu')) closeMenu(); }
+function closeMenu() {
+  $('#menuRoot').innerHTML = '';
+  document.removeEventListener('mousedown', menuOutside);
+}
+
+function openPalette() {
+  closeMenu();
+  const nav = [
+    { group: 'Actions', label: 'New meeting', icon: 'mic', hint: 'N', run: goNewMeeting },
+    { group: 'Actions', label: 'Import audio', icon: 'upload', run: openImportModal },
+    { group: 'Actions', label: 'New action item', icon: 'plus', run: () => followupForm(null) },
+    { group: 'Actions', label: 'Upload documents to Knowledge', icon: 'book', run: () => { showView('kb'); $('#wikiFiles').click(); } },
+    { group: 'Navigate', label: 'Home', icon: 'home', run: () => showView('live') },
+    { group: 'Navigate', label: 'Meetings', icon: 'cal', run: () => showView('history') },
+    { group: 'Navigate', label: 'Action items', icon: 'task', run: () => showView('followups') },
+    { group: 'Navigate', label: 'Knowledge', icon: 'book', run: () => showView('kb') },
+    { group: 'Navigate', label: 'Settings', icon: 'gear', run: () => showView('settings') },
+  ];
+  $('#modalRoot').innerHTML = `<div class="modal-mask palette-mask"><div class="palette" role="dialog" aria-label="Command palette">
+    <div class="palette-input">${ICON.search}<input id="palInput" placeholder="Search meetings, action items and commands…" autocomplete="off"/><kbd>Esc</kbd></div>
+    <div class="palette-list" id="palList"></div>
+    <div class="palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> to navigate</span><span><kbd>Enter</kbd> to open</span><span><kbd>Esc</kbd> to close</span></div>
+  </div></div>`;
+  $('.palette-mask').onmousedown = (e) => { if (e.target.classList.contains('palette-mask')) closeModal(); };
+  let items = [], sel = 0;
+  const draw = () => {
+    const q = $('#palInput').value.trim().toLowerCase();
+    const meetings = (S.sessions || []).filter((s) => !q || s.title.toLowerCase().includes(q) || (s.preview || '').toLowerCase().includes(q))
+      .slice(0, q ? 8 : 5).map((s) => ({ group: 'Meetings', label: displayTitle(s.title), icon: 'wave', hint: fmtDate(s.started_at), run: () => openMeeting(s.id) }));
+    const fu = (typeof trackedItems !== 'undefined' ? trackedItems : []).filter((i) => i.state !== 'closed' && q && i.title.toLowerCase().includes(q))
+      .slice(0, 5).map((i) => ({ group: 'Action items', label: i.title, icon: 'task', hint: i.owner || '', run: () => followupForm(i) }));
+    const cmds = nav.filter((n) => !q || n.label.toLowerCase().includes(q));
+    items = q ? [...meetings, ...fu, ...cmds] : [...cmds, ...meetings];
+    sel = Math.min(sel, Math.max(0, items.length - 1));
+    let group = null;
+    $('#palList').innerHTML = items.map((it, i) => {
+      const head = it.group !== group ? `<div class="pal-group">${esc(it.group)}</div>` : '';
+      group = it.group;
+      return `${head}<button class="pal-item ${i === sel ? 'sel' : ''}" data-i="${i}" type="button"><span class="pi-ico">${ICON[it.icon]}</span>
+        <span>${esc(it.label)}</span>${it.hint ? `<small>${esc(it.hint)}</small>` : ''}</button>`;
+    }).join('') || '<div class="empty-hint">No results</div>';
+    $$('#palList .pal-item').forEach((b) => {
+      b.onmousemove = () => { if (sel !== Number(b.dataset.i)) { sel = Number(b.dataset.i); draw(); } };
+      b.onclick = () => run(Number(b.dataset.i));
+    });
+    const cur = $('#palList .pal-item.sel'); if (cur) cur.scrollIntoView({ block: 'nearest' });
+  };
+  const run = (i) => { const it = items[i]; if (!it) return; closeModal(); it.run(); };
+  const input = $('#palInput');
+  input.oninput = () => { sel = 0; draw(); };
+  input.onkeydown = (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); sel = Math.min(items.length - 1, sel + 1); draw(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); sel = Math.max(0, sel - 1); draw(); }
+    else if (e.key === 'Enter') { e.preventDefault(); run(sel); }
+  };
+  draw();
+  input.focus();
+}
+
+function goNewMeeting() {
+  if (S.live && S.live.recording) { showView('live'); return; }
+  showView('live');
+  setTimeout(() => { const t = $('#startTitle'); t.focus(); t.select(); }, 50);
+}
+
+function showHelp() {
+  openModal(`<h3>Help &amp; shortcuts</h3><p class="modal-sub">Everything you need to run a great meeting with Meeting Copilot.</p>
+    <div class="help-grid">
+      <ol class="help-steps">
+        <li><span><b>Check your audio.</b> On Home, make sure the microphone and system-audio level bars move.</span></li>
+        <li><span><b>Start recording.</b> Speakers, live captions and AI highlights appear as people talk. Use <b>Highlight</b> for key moments.</span></li>
+        <li><span><b>End the meeting.</b> The recording is refined (recognition + speaker separation) and notes are generated.</span></li>
+        <li><span><b>Follow up.</b> Open the meeting to edit notes, export, draft a recap email or track action items.</span></li>
+      </ol>
+      <div>
+        <div class="q-label" style="margin-bottom:10px">Keyboard shortcuts</div>
+        <div class="shortcut-list">
+          <div><span>Command palette</span><span><kbd>⌘</kbd> <kbd>K</kbd></span></div>
+          <div><span>New meeting</span><kbd>N</kbd></div>
+          <div><span>Help</span><kbd>?</kbd></div>
+          <div><span>Close dialog</span><kbd>Esc</kbd></div>
+        </div>
+        <div class="callout info" style="margin:16px 0 0">${ICON.info}<div>Bluetooth or USB headset missing? Enable it in your operating system’s sound settings first.</div></div>
+      </div>
+    </div>
+    <div class="modal-foot"><button class="btn primary" id="mOk">Got it</button></div>`, 'lg');
+  $('#mOk').onclick = closeModal;
+}
+
+// =====================================================================
+// Init
+// =====================================================================
 async function init() {
   window.addEventListener('hashchange', () => {
-    const v = location.hash.slice(1);
-    if (['live', 'notes', 'history', 'kb', 'followups', 'settings'].includes(v) && v !== S.view) showView(v, true);
+    const h = location.hash.slice(1);
+    if (h.startsWith('notes:')) { const id = decodeURIComponent(h.slice(6)); if (id !== S.notesId || S.view !== 'notes') openMeeting(id); return; }
+    if (VIEWS.includes(h) && h !== S.view) showView(h, true);
   });
+  document.addEventListener('keydown', (e) => {
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement && document.activeElement.tagName);
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); return; }
+    if (e.key === 'Escape') { if ($('#menuRoot').innerHTML) closeMenu(); else if ($('#modalRoot').innerHTML) closeModal(); return; }
+    if (typing || e.metaKey || e.ctrlKey || e.altKey || $('#modalRoot').innerHTML) return;
+    if (e.key === 'n' || e.key === 'N') { e.preventDefault(); goNewMeeting(); }
+    else if (e.key === '?') { e.preventDefault(); showHelp(); }
+  });
+
   $('#btnHelp').onclick = showHelp;
-  $('#btnQuit').onclick = () => {
-    openModal(`<h3>退出程序？</h3><p class="muted">正在进行的会议会被结束并保存。</p>
-      <div class="modal-foot"><button class="btn ghost" id="mCancel">取消</button>
-      <button class="btn danger" id="mOk">退出</button></div>`);
-    $('#mCancel').onclick = closeModal;
-    $('#mOk').onclick = async () => {
-      try { if (S.live && S.live.recording) await api('/api/session/stop', {}); } catch (e) {}
-      api('/api/quit', {}).catch(() => {});
-    };
+  $('#btnPalette').onclick = openPalette;
+  $('#btnNewFromNav').onclick = goNewMeeting;
+  $('#recIndicator').onclick = () => showView('live');
+  $('#btnQuit').onclick = async () => {
+    const recording = S.live && S.live.recording;
+    const ok = await confirmDialog({
+      title: 'Quit Meeting Copilot?',
+      body: recording ? 'The meeting in progress will be stopped and saved before quitting.' : 'The local server will shut down and this window will stop responding.',
+      okText: 'Quit', danger: true,
+    });
+    if (!ok) return;
+    try { if (recording) await api('/api/session/stop', {}); } catch (e) { /* ignore */ }
+    api('/api/quit', {}).catch(() => {});
+    document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#85858e;font:14px var(--font)">Meeting Copilot has quit. You can close this window.</div>';
   };
 
   $('#btnStart').onclick = startMeeting;
+  $('#startTitle').onkeydown = (e) => { if (e.key === 'Enter') startMeeting(); };
+  $('#btnImportAudio').onclick = openImportModal;
+  $('#btnPlayTest').onclick = async () => { await api('/api/devices/play-test', {}).catch(() => {}); toast('Playing test sound — watch the system audio level'); };
+  $('#selSys').onchange = () => { startProbe(); };
+  $('#selMic').onchange = () => { startProbe(); renderReadiness(); };
+
   async function requestReview(topic) {
-    const id = S.live?.id;
+    const id = S.live && S.live.id;
     try {
       const r = await api('/api/session/insights/refresh', { session_id: id, topic });
-      if (S.live?.id === id && r.state.id === id) {
-        S.live = r.state;
-        renderReview(r.state);
-      }
+      if (S.live && S.live.id === id && r.state.id === id) { S.live = r.state; renderReview(r.state); }
     } catch (e) { toast(e.message, true); }
   }
   $('#btnReviewRefresh').onclick = () => requestReview();
-  $('#reviewScopeForm').onsubmit = e => {
-    e.preventDefault();
-    const topic = $('#reviewScope').value.trim();
-    if (S.live) requestReview(topic);
-  };
-  $('#btnDetails').onclick = e => {
-    const expanded = $('#live-running').classList.toggle('details-open');
-    e.currentTarget.setAttribute('aria-expanded', String(expanded));
-  };
-  $('#btnHistImport').onclick = openImportModal;
-  $('#btnHistTrash').onclick = openTrashModal;
-  $('#notesSessionSel').onchange = (e) => loadNotes(e.target.value);
-  $('#btnPlayTest').onclick = async () => {
-    await api('/api/devices/play-test', {});
-    toast('正在播放测试语音，看"系统声音"电平条');
-  };
-  $('#selSys').onchange = startProbe;
-  $('#selMic').onchange = startProbe;
+  $('#reviewScopeForm').onsubmit = (e) => { e.preventDefault(); if (S.live) requestReview($('#reviewScope').value.trim()); };
+  $$('#sideTabs .seg').forEach((t) => (t.onclick = () => {
+    S.sideTab = t.dataset.side;
+    $$('#sideTabs .seg').forEach((x) => x.classList.toggle('active', x === t));
+    $$('.side-body').forEach((p) => p.classList.toggle('hidden', p.dataset.pane !== S.sideTab));
+  }));
+
   $('#btnStop').onclick = async () => {
     if (!S.live) return;
-    try {
-      const r = await api('/api/session/stop', {});
-      S.live = r.state; renderLive();
-      toast('录音已保存，正在生成纪要');
-    } catch (e) { toast(e.message, true); }
+    const ok = await confirmDialog({ title: 'End this meeting?', body: 'Recording stops and Meeting Copilot will refine the transcript and generate notes.', okText: 'End meeting', danger: true });
+    if (!ok) return;
+    try { const r = await api('/api/session/stop', {}); S.live = r.state; renderLive(); toast('Recording saved — generating notes'); }
+    catch (e) { toast(e.message, true); }
   };
   $('#btnPause').onclick = async () => {
     if (!S.live) return;
-    const r = await api('/api/session/pause', { paused: !S.live.paused });
-    S.live = r.state; renderLive();
+    try { const r = await api('/api/session/pause', { paused: !S.live.paused }); S.live = r.state; renderLive(); }
+    catch (e) { toast(e.message, true); }
   };
   $('#btnMark').onclick = async () => {
-    try { await api('/api/session/mark', { label: '重点' }); toast('已标记重点'); pollState(); }
+    try { await api('/api/session/mark', { label: 'Highlight' }); toast('Moment highlighted'); pollState(); }
     catch (e) { toast(e.message, true); }
   };
   $('#btnSpkManage').onclick = openSpeakerModal;
@@ -1913,7 +2179,7 @@ async function init() {
     try {
       const r = await api('/api/session/mic-mute', { muted: !S.live.mic_muted });
       S.live = r.state; renderLive();
-      toast(S.live.mic_muted ? '麦克风已静音' : '麦克风已取消静音');
+      toast(S.live.mic_muted ? 'Microphone muted' : 'Microphone unmuted');
     } catch (e) { toast(e.message, true); }
   };
   $('#btnRefreshInsights').onclick = async () => {
@@ -1921,56 +2187,54 @@ async function init() {
     try {
       const r = await api('/api/session/insights/refresh', {});
       S.live = r.state; renderLive();
-      toast(r.started ? '正在刷新实时洞察…' : '暂无足够内容或正在刷新中');
+      toast(r.started ? 'Refreshing highlights…' : 'Not enough new content yet, or a refresh is in progress');
     } catch (e) { toast(e.message, true); }
   };
-  $$('.tab[data-tab]').forEach((t) => (t.onclick = () => {
-    S.liveTab = t.dataset.tab;
-    $('#btnRefreshInsights').classList.toggle('hidden', S.liveTab !== 'ai');
-    $('.tab-tools').classList.toggle('hidden', S.liveTab !== 'text');
-    $$('.tab[data-tab]').forEach((x) => x.classList.toggle('active', x === t));
-    $('#transcriptBody').classList.toggle('hidden', S.liveTab !== 'text');
-    $('#aiLiveBody').classList.toggle('hidden', S.liveTab !== 'ai');
-  }));
   $('#liveSearch').oninput = (e) => { S.liveSearch = e.target.value; if (S.live) renderTranscript(S.live); };
   $('#btnFilterMarked').onclick = () => {
     S.onlyMarked = !S.onlyMarked;
-    $('#btnFilterMarked').style.color = S.onlyMarked ? 'var(--blue)' : '';
+    $('#btnFilterMarked').classList.toggle('on', S.onlyMarked);
     if (S.live) renderTranscript(S.live);
   };
-  $('#btnViewNotes').onclick = () => { S.notesId = S.live ? S.live.id : null; showView('notes'); };
+  $('#btnViewNotes').onclick = () => { if (S.live) openMeeting(S.live.id); };
   $('#btnNewMeeting').onclick = async () => {
     await api('/api/session/new', {}).catch(() => {});
     S.live = null; S.utts = []; S.since = 0;
     $('#startTopic').value = '';
+    $('#startTitle').value = defaultTitle();
     stopPolling();
-    renderLive();
-    startProbe();
-    refreshDevices();
+    renderLive(); renderHome();
+    refreshDevices().catch(() => {});
+    startPolling();
   };
 
-  $('#histSearch').oninput = (e) => { S.histQuery = e.target.value; S.histPage = 1; loadHistory(); };
+  $('#histSearch').oninput = debounce((e) => { S.histQuery = e.target.value.trim(); loadHistory(); }, 220);
   $('#histSort').onchange = (e) => { S.histSort = e.target.value; loadHistory(); };
   $('#btnHistRefresh').onclick = loadHistory;
-  $('#wikiSources').ontoggle = async e => {
+  $('#btnHistImport').onclick = openImportModal;
+  $('#btnHistTrash').onclick = openTrashModal;
+
+  $$('#kbTabs .tab').forEach((t) => (t.onclick = () => showKbTab(t.dataset.kbtab)));
+  $$('#wikiModeCards input').forEach((r) => (r.onchange = () => { $('#wikiMode').value = r.value; }));
+  $('#wikiSources').ontoggle = async (e) => {
     if (!e.currentTarget.open || $('#wikiSourceList').dataset.loaded) return;
     try {
       const r = await api('/api/wiki/sources');
-      $('#wikiSourceList').innerHTML = r.meetings.map(m => `<label class="check"><input type="checkbox"
+      $('#wikiSourceList').innerHTML = r.meetings.map((m) => `<label class="check"><input type="checkbox"
         data-sid="${esc(m.id)}" ${m.included ? 'checked' : ''}> ${esc(m.title)}</label>`).join('')
-        || '<span class="muted">暂无会议文字稿或导入资料</span>';
+        || '<span class="muted sm">No transcripts or imported documents yet.</span>';
       $('#wikiSourceList').dataset.loaded = '1';
-    } catch (e) { toast(e.message, true); }
+    } catch (err) { toast(err.message, true); }
   };
   $('#wikiSave').onclick = async () => {
     try {
       const excluded = $('#wikiSourceList').dataset.loaded
-        ? $$('#wikiSourceList input:not(:checked)').map(el => el.dataset.sid) : undefined;
+        ? $$('#wikiSourceList input:not(:checked)').map((el) => el.dataset.sid) : undefined;
       await api('/api/wiki/mode', { mode: $('#wikiMode').value, excluded });
       clearTimeout(S.wikiTimer);
       await loadWiki();
       $('#kbHits').textContent = '';
-      toast('知识库设置已保存');
+      toast('Knowledge settings saved');
     } catch (e) { toast(e.message, true); }
   };
   $('#wikiKind').onchange = kbSearch;
@@ -1979,12 +2243,15 @@ async function init() {
   $('#btnKbAsk').onclick = kbAsk;
   $('#kbQuestion').onkeydown = (e) => { if (e.key === 'Enter') kbAsk(); };
 
+  $('#startTitle').value = defaultTitle();
   try {
     const b = await api('/api/bootstrap');
     S.platform = b.platform || 'win32';
     S.models = b.models || null;
     S.asr = b.asr || S.asr;
     S.ui = b.ui || S.ui;
+    S.llm = b.llm || S.llm;
+    S.realtimeBackend = (b.realtime && b.realtime.backend) || '';
     S.subtitle = S.ui.subtitle !== false;
     S.trashCount = b.trash_count || 0;
     document.body.classList.toggle('no-subtitle', !S.subtitle);
@@ -1992,48 +2259,27 @@ async function init() {
     if (b.realtime && typeof b.realtime.enabled === 'boolean') $('#optRealtime').checked = b.realtime.enabled;
     if (b.llm && typeof b.llm.live_insights === 'boolean') $('#optInsights').checked = b.llm.live_insights;
     S.devices = b.devices;
-    S.sessions = b.sessions;
+    S.sessions = b.sessions || [];
     fillDevices();
+    const savedSys = localStorage.getItem('dev_sys'), savedMic = localStorage.getItem('dev_mic');
+    if (savedSys && S.devices.loopbacks.some((d) => d.id === savedSys)) $('#selSys').value = savedSys;
+    if (savedMic && S.devices.mics.some((d) => d.id === savedMic)) $('#selMic').value = savedMic;
     renderModelBanner();
-    const tb = $('#trashBadge');
-    if (tb) tb.textContent = S.trashCount ? `(${S.trashCount})` : '';
+    renderSystemCard();
+    $('#trashBadge').textContent = S.trashCount || '';
     if (b.state) {
-      S.live = b.state;
-      S.since = 0;                 // 从头拉，别的窗口开的会也能看到完整转写
-      S.utts = [];
+      S.live = b.state; S.since = 0; S.utts = [];
       S.base = Date.now() - (S.live.elapsed || 0) * 1000;
-      renderLive();
     }
-    if (!b.state) renderLive();
+    renderLive();
     startPolling();
-    if (!S.live || !S.live.recording) startProbe();
   } catch (e) {
-    toast('初始化失败：' + e.message, true);
+    toast('Couldn’t initialize: ' + e.message, true);
   }
-  // 默认会议名
-  const now = new Date();
-  $('#startTitle').value = `会议 ${now.getMonth() + 1}-${now.getDate()} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  const savedSys = localStorage.getItem('dev_sys'), savedMic = localStorage.getItem('dev_mic');
-  if (savedSys && S.devices.loopbacks.some((d) => d.id === savedSys)) $('#selSys').value = savedSys;
-  if (savedMic && S.devices.mics.some((d) => d.id === savedMic)) $('#selMic').value = savedMic;
-  if (savedSys || savedMic) startProbe();
-
-  // URL 里带 #notes / #history / #settings 时直接开对应页面
+  loadKbMini();
   const want = location.hash.slice(1);
-  if (['notes', 'history', 'kb', 'followups', 'settings'].includes(want)) showView(want, true);
-}
-
-function showHelp() {
-  openModal(`<h3>使用说明</h3>
-    <div style="line-height:1.9">
-      <p><b>1. 开始前</b>：在"实时转写"页确认两条电平条都会跳动——系统声音代表远端，麦克风代表你。</p>
-      <p><b>2. 开会</b>：点"开始转写"。说话人、实时文字、要点会边录边出现；重要的地方点"标记重点"。</p>
-      <p><b>3. 结束</b>：点"结束转写"。程序会重新精修一遍（识别 + 说话人分离）并生成会议纪要。</p>
-      <p><b>4. 会后</b>：在“会议记录”里回听录音，点“查看纪要”即可编辑、导出或生成汇报邮件。</p>
-      <p class="muted">提示：蓝牙/USB 耳机麦克风如果没出现在列表里，先在 Windows 声音设置里确认它已启用。</p>
-    </div>
-    <div class="modal-foot"><button class="btn primary" id="mOk">知道了</button></div>`);
-  $('#mOk').onclick = closeModal;
+  if (want.startsWith('notes:')) { S.notesId = decodeURIComponent(want.slice(6)); showView('notes', true); return; }
+  showView(VIEWS.includes(want) && want !== 'notes' ? want : 'live', true);
 }
 
 window.addEventListener('DOMContentLoaded', init);

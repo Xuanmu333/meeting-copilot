@@ -1,384 +1,559 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>会议实时转写</title>
+<title>Carbon to Silicon · Meeting Copilot</title>
 <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
 <div id="app">
   <div class="shell">
-    <!-- 左侧全高深色导航栏 -->
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-logo" aria-hidden="true">
-          <svg viewBox="0 0 24 24"><path d="M4 11v2M8 7v10M12 4v16M16 7v10M20 11v2"/></svg>
+
+    <!-- ============ Sidebar ============ -->
+    <aside class="sidebar" aria-label="Primary">
+      <div class="ws">
+        <div class="ws-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M4 12h2l2-6 4 12 3-9 2 3h3"/></svg>
         </div>
-        <div class="brand-text">
-          <div class="brand-row">
-            <span class="brand-name">碳基到硅基</span>
-          </div>
-          <div class="brand-sub">AI Meeting Copilot</div>
+        <div class="ws-text">
+          <div class="ws-name">Carbon to Silicon</div>
+          <div class="ws-sub">Meeting Copilot</div>
         </div>
       </div>
 
-      <nav class="nav-list" aria-label="会议工作区">
-        <a class="nav-item active" data-view="live" aria-current="page" href="#live">
-          <svg viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg>
-          <span>实时转写</span>
-        </a>
-        <a class="nav-item" data-view="history" href="#history">
-          <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 7v5l3 2"/></svg>
-          <span>会议记录</span>
-        </a>
-        <a class="nav-item" data-view="followups" href="#followups">
-          <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="16" rx="3"/><path d="M8 3v4M16 3v4M8 14l3 3 5-6"/></svg>
-          <span>待跟进</span><small id="followupBadge"></small>
-        </a>
-        <a class="nav-item" data-view="kb" href="#kb">
-          <svg viewBox="0 0 24 24"><path d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
-          <span>知识库</span>
-        </a>
-      </nav>
+      <button class="new-meeting" id="btnNewFromNav" type="button">
+        <span class="rec-dot" aria-hidden="true"></span>
+        <span>New meeting</span>
+        <kbd>N</kbd>
+      </button>
+
+      <button class="nav-search" id="btnPalette" type="button">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <span>Search</span>
+        <kbd>⌘K</kbd>
+      </button>
+
+      <div class="nav-group">
+        <div class="nav-label">Workspace</div>
+        <nav class="nav-list">
+          <a class="nav-item active" data-view="live" href="#live">
+            <svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+            <span>Home</span>
+            <span class="nav-live hidden" id="navLiveDot" title="Recording in progress"></span>
+          </a>
+          <a class="nav-item" data-view="history" href="#history">
+            <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M3 9h18M8 2v4M16 2v4"/></svg>
+            <span>Meetings</span>
+            <span class="nav-count" id="navMeetingCount"></span>
+          </a>
+          <a class="nav-item" data-view="followups" href="#followups">
+            <svg viewBox="0 0 24 24"><path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/></svg>
+            <span>Action items</span>
+            <span class="nav-count warn" id="followupBadge"></span>
+          </a>
+          <a class="nav-item" data-view="kb" href="#kb">
+            <svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg>
+            <span>Knowledge</span>
+          </a>
+        </nav>
+      </div>
+
+      <div class="nav-group nav-recent">
+        <div class="nav-label">Recent</div>
+        <div class="recent-list" id="recentList"></div>
+      </div>
 
       <div class="nav-bottom">
         <a class="nav-item" data-view="settings" href="#settings">
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/></svg>
-          <span>设置</span>
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Settings</span>
         </a>
-        <div class="sidebar-foot">
-          <button class="sf-btn" id="btnHelp" title="使用说明">
-            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7"/><circle cx="12" cy="17" r=".6" fill="currentColor"/></svg>
-            <span>说明</span>
-          </button>
-          <button class="sf-btn danger" id="btnQuit" title="退出程序">
-            <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5M21 12H9"/></svg>
-            <span>退出</span>
+        <button class="nav-item" id="btnHelp" type="button">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 2.5-3 4.5"/><path d="M12 17.5h.01"/></svg>
+          <span>Help &amp; shortcuts</span>
+        </button>
+
+        <div class="sys-card" id="sysCard">
+          <div class="sys-row"><span class="sdot" id="sysEngineDot"></span><span id="sysEngine">Checking speech engine…</span></div>
+          <div class="sys-row"><span class="sdot" id="sysAiDot"></span><span id="sysAi">Checking AI model…</span></div>
+          <button class="sys-quit" id="btnQuit" type="button" title="Quit Meeting Copilot">
+            <svg viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/></svg>
+            Quit
           </button>
         </div>
       </div>
     </aside>
 
-    <!-- 主内容区 -->
-    <main class="content">
-
-      <!-- ============ 实时转写 ============ -->
-      <section class="view" id="view-live">
-        <!-- 空闲：开始会议 -->
-        <div id="live-idle" class="live-idle">
-          <div class="card start-card">
-            <div class="start-hero">
-              <h1>开始一场会议</h1>
-              <p class="muted">选择音频来源，即可开始本地录音与实时转写。</p>
-            </div>
-            <div id="modelBanner" class="model-banner hidden"></div>
-
-            <label class="field">
-              <span class="field-label">会议名称</span>
-              <input id="startTitle" type="text" placeholder="例如：PDC TPM Weekly Sync" />
-            </label>
-
-            <details class="start-devices"><summary>录音设备</summary>
-            <div class="device-grid">
-              <div class="device-box">
-                <div class="device-head">
-                  <span class="device-title">
-                    <span class="dev-ico"><svg viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg></span>
-                    系统声音（远端）
-                  </span>
-                  <button class="btn ghost sm" id="btnPlayTest">播放测试语音</button>
-                </div>
-                <select id="selSys"></select>
-                <div class="meter"><div class="meter-fill" id="meterSys"></div></div>
-                <div class="device-hint" id="hintSys">选择回环设备，播放测试语音时这里应该有跳动</div>
-              </div>
-              <div class="device-box">
-                <div class="device-head">
-                  <span class="device-title">
-                    <span class="dev-ico"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></span>
-                    麦克风（你）
-                  </span>
-                  <span class="chip" id="micChip">未检测</span>
-                </div>
-                <select id="selMic"></select>
-                <div class="meter"><div class="meter-fill" id="meterMic"></div></div>
-                <div class="device-hint" id="hintMic">对着麦克风说话，这里应该有跳动</div>
-              </div>
-            </div>
-
-            </details>
-            <details class="start-devices"><summary>本场转写与追问</summary>
-            <div class="start-options">
-              <label class="check"><input type="checkbox" id="optRealtime" checked /> 实时转写</label>
-              <label class="check"><input type="checkbox" id="optInsights" checked /> AI 实时要点与评审追问</label>
-            </div>
-
-            <label class="field"><span class="field-label">追问主题（可选）</span><input id="startTopic" maxlength="200" placeholder="留空时从会议发言自动识别"></label>
-            </details>
-            <div class="start-actions">
-              <button class="btn primary lg" id="btnStart">
-                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="5" fill="currentColor" stroke="none"/></svg>
-                开始转写
-              </button>
-              <span class="muted" id="startMsg"></span>
-            </div>
-          </div>
+    <!-- ============ Main ============ -->
+    <div class="main">
+      <header class="topbar">
+        <nav class="crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
+        <div class="topbar-right">
+          <button class="rec-indicator hidden" id="recIndicator" type="button" title="Return to the live meeting">
+            <span class="pulse"></span><span id="recIndicatorText">Recording</span>
+          </button>
+          <span class="top-status" id="topStatus"></span>
         </div>
+      </header>
 
-        <!-- 进行中 -->
-        <div id="live-running" class="hidden">
-          <div class="live-head">
-            <div class="live-title-row">
-              <h2 id="liveTitle" class="live-title">会议</h2>
-              <div class="live-meta">
-                <span class="pill live" id="livePill">
-                  <i></i><b>会议进行中</b>
-                  <span class="pill-dot">·</span>
-                  <span class="timer" id="liveTimer">00:00:00</span>
-                </span>
-                <span class="lang-chip" id="liveLang">自动（中英混说）</span>
-                <span class="wave" id="liveWave"></span>
+      <main class="content" id="content">
+
+        <!-- ============ Home / Live ============ -->
+        <section class="view" id="view-live">
+
+          <!-- Idle: dashboard -->
+          <div id="live-idle" class="page">
+            <div class="page-hero">
+              <div>
+                <div class="eyebrow" id="homeDate"></div>
+                <h1 class="page-title" id="homeGreeting">Welcome back</h1>
+                <p class="page-sub">Capture, understand and follow up on every conversation — transcribed locally on this device.</p>
               </div>
             </div>
-            <div class="live-actions">
-              <button class="btn ghost" id="btnDetails" aria-expanded="false" aria-controls="liveDetails">会议详情</button>
-              <button class="btn outline" id="btnMark">
-                <svg viewBox="0 0 24 24"><path d="M12 3l2.6 5.4 6 .9-4.3 4.2 1 6L12 16.7 6.7 19.5l1-6L3.4 9.3l6-.9z"/></svg>
-                标记重点
-              </button>
-              <button class="btn danger-soft" id="btnStop">
-                <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
-                结束转写
-              </button>
+
+            <div class="home-grid">
+              <!-- Start a meeting -->
+              <section class="card start-card" aria-labelledby="startHeading">
+                <div class="card-hd">
+                  <div>
+                    <h2 id="startHeading">Start a meeting</h2>
+                    <p class="hd-sub">Choose your audio sources and start recording. Transcription begins instantly.</p>
+                  </div>
+                  <span class="badge neutral" id="engineBadge">Local engine</span>
+                </div>
+
+                <div id="modelBanner" class="callout warn hidden"></div>
+
+                <div class="card-bd">
+                  <div class="title-grid">
+                    <label class="field">
+                      <span class="field-label">Meeting title</span>
+                      <input id="startTitle" type="text" class="input" placeholder="e.g. Weekly product sync" />
+                    </label>
+                    <label class="field">
+                      <span class="field-label">Focus topic <em>optional</em></span>
+                      <input id="startTopic" class="input" maxlength="200" placeholder="Detected from the conversation" />
+                    </label>
+                  </div>
+
+                  <div class="field-label">Audio sources</div>
+                  <div class="source-list">
+                    <div class="source-row">
+                      <div class="source-ico"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></div>
+                      <div class="source-main">
+                        <div class="source-top">
+                          <span class="source-name">Microphone</span>
+                          <span class="source-desc">Your voice</span>
+                          <span class="badge" id="micChip">Not detected</span>
+                        </div>
+                        <select id="selMic" class="input"></select>
+                        <div class="meter"><div class="meter-fill" id="meterMic"></div></div>
+                        <div class="hint" id="hintMic">Speak into your microphone — the level bar should move.</div>
+                      </div>
+                    </div>
+                    <div class="source-row">
+                      <div class="source-ico"><svg viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg></div>
+                      <div class="source-main">
+                        <div class="source-top">
+                          <span class="source-name">System audio</span>
+                          <span class="source-desc">Remote participants</span>
+                          <button class="btn ghost xs" id="btnPlayTest" type="button">Play test sound</button>
+                        </div>
+                        <select id="selSys" class="input"></select>
+                        <div class="meter"><div class="meter-fill" id="meterSys"></div></div>
+                        <div class="hint" id="hintSys">Pick a loopback device. Playing the test sound should move the level bar.</div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="options-grid">
+                    <label class="toggle-card">
+                      <span class="tc-text"><b>Live transcription</b><small>Show captions while the meeting runs</small></span>
+                      <span class="switch"><input type="checkbox" id="optRealtime" checked /><span></span></span>
+                    </label>
+                    <label class="toggle-card">
+                      <span class="tc-text"><b>AI copilot</b><small>Live highlights and review questions</small></span>
+                      <span class="switch"><input type="checkbox" id="optInsights" checked /><span></span></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="card-ft">
+                  <button class="btn primary lg" id="btnStart" type="button">
+                    <span class="rec-dot light"></span> Start recording
+                  </button>
+                  <button class="btn secondary lg" id="btnImportAudio" type="button">
+                    <svg viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5"/><path d="M20 15v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4"/></svg>
+                    Import audio
+                  </button>
+                  <span class="muted sm" id="startMsg"></span>
+                </div>
+              </section>
+
+              <!-- Readiness -->
+              <aside class="home-side">
+                <section class="card">
+                  <div class="card-hd tight"><h3>Readiness</h3><span class="badge" id="readyBadge"></span></div>
+                  <ul class="check-list" id="readinessList"></ul>
+                </section>
+                <section class="card">
+                  <div class="card-hd tight"><h3>Knowledge base</h3><a class="link" href="#kb">Open</a></div>
+                  <div class="kb-mini" id="kbMini"><div class="skeleton"></div></div>
+                </section>
+              </aside>
+            </div>
+
+            <div class="stats" id="homeStats"></div>
+
+            <div class="home-lists">
+              <section class="card">
+                <div class="card-hd tight"><h3>Recent meetings</h3><a class="link" href="#history">View all</a></div>
+                <div class="row-list" id="homeRecent"></div>
+              </section>
+              <section class="card">
+                <div class="card-hd tight"><h3>Action items due</h3><a class="link" href="#followups">View all</a></div>
+                <div class="row-list" id="homeFollowups"></div>
+              </section>
             </div>
           </div>
 
-          <div id="liveWarnings"></div>
-
-          <div class="live-grid">
-            <!-- 中间：转写 -->
-            <div class="card transcript-card">
-              <div class="tabs">
-                <button class="tab active" data-tab="text">实时转写</button>
-                <button class="tab" data-tab="ai">实时要点</button>
-                <button class="btn ghost sm hidden" id="btnRefreshInsights">刷新要点</button>
-                <div class="tab-tools">
-                  <div class="search-mini">
-                    <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-                    <input id="liveSearch" placeholder="搜索转写…" />
+          <!-- Running -->
+          <div id="live-running" class="hidden">
+            <div class="session-bar">
+              <div class="sb-left">
+                <span class="sb-status" id="livePill"><span class="pulse"></span><b>Recording</b></span>
+                <div class="sb-titles">
+                  <h1 id="liveTitle">Meeting</h1>
+                  <div class="sb-meta">
+                    <span class="mono" id="liveTimer">00:00:00</span>
+                    <span class="dot-sep"></span>
+                    <span id="liveLang">Auto-detect</span>
+                    <span class="dot-sep"></span>
+                    <span id="barDevice">Audio connected</span>
+                    <span class="wave" id="liveWave" aria-hidden="true"></span>
                   </div>
-                  <button class="icon-btn bordered" id="btnFilterMarked" title="只看标记的重点">
-                    <svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg>
+                </div>
+              </div>
+              <div class="sb-right">
+                <div class="seg-ctl">
+                  <button class="icon-toggle" id="btnMicToggle" type="button" title="Mute microphone">
+                    <svg viewBox="0 0 24 24" id="icoMic"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+                    <span id="lblMicToggle">Mic on</span>
+                  </button>
+                  <button class="icon-toggle" id="btnSubtitle" type="button" title="Toggle captions">
+                    <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 13h3M7 16h6M14 13h3"/></svg>
+                    <span>Captions</span>
                   </button>
                 </div>
+                <button class="btn secondary" id="btnMark" type="button">
+                  <svg viewBox="0 0 24 24"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
+                  Highlight
+                </button>
+                <button class="btn secondary" id="btnPause" type="button">
+                  <svg viewBox="0 0 24 24" id="icoPause"><path d="M9 6v12M15 6v12"/></svg>
+                  <span id="lblPause">Pause</span>
+                </button>
+                <button class="btn danger" id="btnStop" type="button">
+                  <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                  End meeting
+                </button>
               </div>
-              <div class="transcript-body" id="transcriptBody"></div>
-              <div class="transcript-body hidden" id="aiLiveBody"></div>
             </div>
 
-            <aside id="reviewAssistant" aria-label="Review Assistant">
-              <header class="review-heading"><h3>评审助手</h3>
-                <button class="btn ghost sm" id="btnReviewRefresh">刷新</button></header>
-              <p id="reviewStatus" role="status"></p>
-              <section class="review-pane"><h4>通用追问 <span>General</span></h4>
-                <div class="review-questions" id="reviewGeneral"></div></section>
-              <section class="review-pane"><h4>主题追问 <span id="reviewTopicLabel">Topic</span></h4>
-                <form id="reviewScopeForm"><input id="reviewScope" maxlength="200" aria-label="追问主题" placeholder="自动识别，也可指定主题" autocomplete="off">
-                  <button class="btn ghost sm" type="submit">应用</button></form>
-                <div class="review-questions" id="reviewScoped"></div>
-                <div id="relatedFollowups"></div></section>
-            </aside>
-            <aside id="liveDetails" aria-label="会议详情">
-              <!-- 说话人 -->
-              <div class="card speakers-card" id="livePeople">
-                <div class="card-head">
-                  <h3>说话人 <span class="count" id="spkCount">(0)</span></h3>
-                  <button class="icon-btn" id="btnSpkManage" title="说话人管理">···</button>
+            <div id="liveWarnings"></div>
+
+            <div class="live-grid">
+              <section class="card transcript-card">
+                <div class="tc-head">
+                  <div class="tc-title">
+                    <h3>Live transcript</h3>
+                    <span class="muted sm" id="barState">Listening…</span>
+                  </div>
+                  <div class="tc-tools">
+                    <div class="search-inline">
+                      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                      <input id="liveSearch" placeholder="Search transcript" />
+                    </div>
+                    <button class="icon-btn" id="btnFilterMarked" type="button" title="Show highlights only">
+                      <svg viewBox="0 0 24 24"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
+                    </button>
+                  </div>
                 </div>
-                <div class="speaker-list" id="speakerList"></div>
-              </div>
-              <!-- 右侧：洞察 -->
-              <div class="insight-col" id="liveInsights">
-                <div class="card talktime-card">
-                  <div class="card-head"><h3>说话时长</h3></div>
+                <div class="transcript-body" id="transcriptBody"></div>
+                <div class="caption-bar hidden" id="subtitleBar"></div>
+              </section>
+
+              <aside class="card side-panel">
+                <div class="seg-tabs" role="tablist" id="sideTabs">
+                  <button class="seg active" data-side="copilot" type="button">Copilot</button>
+                  <button class="seg" data-side="highlights" type="button">Highlights</button>
+                  <button class="seg" data-side="people" type="button">People <span class="seg-count" id="spkCount">0</span></button>
+                </div>
+
+                <div class="side-body" data-pane="copilot">
+                  <div class="pane-head">
+                    <p class="pane-status" id="reviewStatus" role="status"></p>
+                    <button class="btn ghost xs" id="btnReviewRefresh" type="button">
+                      <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>Refresh
+                    </button>
+                  </div>
+                  <div class="q-block">
+                    <div class="q-label">General follow-ups</div>
+                    <div class="review-questions" id="reviewGeneral"></div>
+                  </div>
+                  <div class="q-block">
+                    <div class="q-label">Topic <span id="reviewTopicLabel" class="q-topic"></span></div>
+                    <form id="reviewScopeForm" class="inline-form">
+                      <input id="reviewScope" class="input sm" maxlength="200" placeholder="Detected automatically — or set a topic" autocomplete="off" />
+                      <button class="btn secondary sm" type="submit">Apply</button>
+                    </form>
+                    <div class="review-questions" id="reviewScoped"></div>
+                    <div id="relatedFollowups"></div>
+                  </div>
+                </div>
+
+                <div class="side-body hidden" data-pane="highlights">
+                  <div class="pane-head">
+                    <p class="pane-status">Updated automatically as the conversation evolves.</p>
+                    <button class="btn ghost xs" id="btnRefreshInsights" type="button">
+                      <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>Refresh
+                    </button>
+                  </div>
+                  <div id="aiLiveBody"></div>
+                </div>
+
+                <div class="side-body hidden" data-pane="people">
+                  <div class="pane-head">
+                    <p class="pane-status">Speakers are identified by voiceprint.</p>
+                    <button class="btn ghost xs" id="btnSpkManage" type="button">Manage</button>
+                  </div>
                   <div class="talkbar" id="talkBar"></div>
-                  <div class="talk-list" id="talkList"></div>
+                  <div class="speaker-list" id="speakerList"></div>
+                </div>
+              </aside>
+            </div>
+          </div>
+
+          <!-- Done: post-processing -->
+          <div id="live-done" class="hidden">
+            <div class="done-wrap">
+              <section class="card done-card">
+                <div class="done-icon" id="doneIcon"><svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></div>
+                <h2 id="doneTitle">Meeting ended</h2>
+                <p class="muted" id="doneMsg">Generating your transcript and notes…</p>
+                <ol class="steps" id="doneSteps"></ol>
+                <div class="progress"><div class="progress-fill" id="doneProgress"></div></div>
+                <div class="done-actions">
+                  <button class="btn primary" id="btnViewNotes" type="button">Open meeting notes</button>
+                  <button class="btn secondary" id="btnNewMeeting" type="button">Start another meeting</button>
+                </div>
+              </section>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============ Meeting detail ============ -->
+        <section class="view hidden" id="view-notes">
+          <div class="page wide" id="notesWrap"></div>
+        </section>
+
+        <!-- ============ Meetings ============ -->
+        <section class="view hidden" id="view-history">
+          <div class="page wide">
+            <div class="page-head">
+              <div>
+                <h1 class="page-title">Meetings</h1>
+                <p class="page-sub" id="histCount">All your recorded and imported meetings.</p>
+              </div>
+              <div class="page-actions">
+                <button class="btn secondary" id="btnHistTrash" type="button">
+                  <svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
+                  Trash <span class="btn-count" id="trashBadge"></span>
+                </button>
+                <button class="btn primary" id="btnHistImport" type="button">
+                  <svg viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5"/><path d="M20 15v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4"/></svg>
+                  Import audio
+                </button>
+              </div>
+            </div>
+
+            <div class="toolbar">
+              <div class="search-field">
+                <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <input id="histSearch" placeholder="Search by title, speaker or keyword" />
+              </div>
+              <div class="toolbar-right">
+                <select id="histSort" class="input sm auto">
+                  <option value="recent">Newest first</option>
+                  <option value="duration">Longest first</option>
+                  <option value="title">Title A–Z</option>
+                </select>
+                <button class="icon-btn bordered" id="btnHistRefresh" type="button" title="Refresh">
+                  <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="card table-card">
+              <div class="mt-head">
+                <span>Meeting</span><span>Date</span><span>Duration</span><span>Speakers</span><span>Status</span><span></span>
+              </div>
+              <div id="histList"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============ Action items ============ -->
+        <section class="view hidden" id="view-followups">
+          <div class="page wide">
+            <div class="page-head">
+              <div>
+                <h1 class="page-title">Action items</h1>
+                <p class="page-sub">Track open questions and commitments across meetings until they are resolved.</p>
+              </div>
+              <div class="page-actions">
+                <button class="btn primary" id="addFollowup" type="button">
+                  <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+                  New action item
+                </button>
+              </div>
+            </div>
+            <div class="stats compact" id="followupStats"></div>
+            <div class="toolbar">
+              <div class="seg-tabs inline" id="followupSeg">
+                <button class="seg active" data-filter="open" type="button">Open</button>
+                <button class="seg" data-filter="closed" type="button">Closed</button>
+              </div>
+              <select id="followupFilter" class="hidden"><option value="open">open</option><option value="closed">closed</option></select>
+            </div>
+            <div class="card table-card">
+              <div class="fu-head"><span>Item</span><span>Status</span><span>Owner</span><span>Follow up</span><span></span></div>
+              <div id="followupList"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============ Knowledge ============ -->
+        <section class="view hidden" id="view-kb">
+          <div class="page wide">
+            <div class="page-head">
+              <div>
+                <h1 class="page-title">Knowledge</h1>
+                <p class="page-sub" id="uploadStatus" role="status">Ask questions across meetings and imported documents.</p>
+              </div>
+              <div class="page-actions">
+                <button class="btn secondary" id="browseMaterials" type="button">Browse sources</button>
+                <button class="btn secondary" id="importMaterial" type="button">Paste text</button>
+                <button class="btn primary" id="uploadMaterials" type="button">
+                  <svg viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5"/><path d="M20 15v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4"/></svg>
+                  Upload documents
+                </button>
+                <input type="file" id="wikiFiles" accept=".md,.markdown,.txt" multiple hidden>
+              </div>
+            </div>
+
+            <div class="tabs" id="kbTabs">
+              <button class="tab active" data-kbtab="ask" type="button">Ask</button>
+              <button class="tab" data-kbtab="search" type="button">Search</button>
+              <button class="tab" data-kbtab="sources" type="button">Sources &amp; indexing</button>
+            </div>
+
+            <div class="kb-pane" data-kbpane="ask">
+              <section class="card chat-card">
+                <div class="kb-chat" id="kbChat"></div>
+                <div class="chat-input">
+                  <input id="kbQuestion" class="input lg" placeholder="Ask anything about your meetings — e.g. What risks were raised last week?" />
+                  <button class="btn primary" id="btnKbAsk" type="button">
+                    <svg viewBox="0 0 24 24"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/></svg>
+                    Ask
+                  </button>
+                </div>
+              </section>
+            </div>
+
+            <div class="kb-pane hidden" data-kbpane="search">
+              <div class="toolbar">
+                <div class="search-field grow">
+                  <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                  <input id="kbSearch" placeholder="Search knowledge pages and transcripts" />
+                </div>
+                <select id="wikiKind" class="input sm auto">
+                  <option value="">All knowledge</option>
+                  <option value="question">Questioning methods</option>
+                  <option value="case">Problems &amp; solutions</option>
+                  <option value="person">People's approaches</option>
+                </select>
+                <button class="btn primary" id="btnKbSearch" type="button">Search</button>
+              </div>
+              <div class="kb-hits" id="kbHits"></div>
+            </div>
+
+            <div class="kb-pane hidden" data-kbpane="sources">
+              <div class="kb-sources-grid">
+                <section class="card">
+                  <div class="card-hd"><div><h3>Indexing mode</h3><p class="hd-sub">Choose how meetings and documents are organized into knowledge.</p></div></div>
+                  <div class="card-bd">
+                    <div class="radio-cards" id="wikiModeCards">
+                      <label class="radio-card"><input type="radio" name="wikiModeR" value="off"><span><b>Off</b><small>Don't organize knowledge automatically.</small></span></label>
+                      <label class="radio-card"><input type="radio" name="wikiModeR" value="local"><span><b>Local index</b><small>Index transcripts on this device. Works offline.</small></span></label>
+                      <label class="radio-card"><input type="radio" name="wikiModeR" value="learn"><span><b>Auto-summarize</b><small>Send included sources to your AI model to extract reusable knowledge.</small></span></label>
+                    </div>
+                    <select id="wikiMode" class="hidden"><option value="off">off</option><option value="local">local</option><option value="learn">learn</option></select>
+                    <details id="wikiSources" class="disclosure">
+                      <summary>Choose included meetings and documents</summary>
+                      <div id="wikiSourceList" class="wiki-sources"></div>
+                    </details>
+                  </div>
+                  <div class="card-ft">
+                    <button class="btn primary" id="wikiSave" type="button">Apply changes</button>
+                    <span class="muted sm" id="wikiStatus" role="status"></span>
+                  </div>
+                </section>
+                <section class="card" id="wikiLearning">
+                  <div class="card-hd"><div><h3>Background summarization</h3><p class="hd-sub" id="wikiLearnState" role="status"></p></div></div>
+                  <div class="card-bd">
+                    <div class="kind-grid" id="wikiLearnKinds">
+                      <button class="kind-card" data-kind="question" type="button"><b>Questioning methods</b><span>0</span></button>
+                      <button class="kind-card" data-kind="case" type="button"><b>Problems &amp; solutions</b><span>0</span></button>
+                      <button class="kind-card" data-kind="person" type="button"><b>People's approaches</b><span>0</span></button>
+                    </div>
+                    <small class="muted" id="wikiLearnTime"></small>
+                  </div>
+                </section>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============ Settings ============ -->
+        <section class="view hidden" id="view-settings">
+          <div class="page wide">
+            <div class="page-head">
+              <div>
+                <h1 class="page-title">Settings</h1>
+                <p class="page-sub">Configure AI providers, speech recognition and how your notes are produced.</p>
+              </div>
+            </div>
+            <div class="settings-layout">
+              <nav class="settings-nav" id="settingsNav" aria-label="Settings sections"></nav>
+              <div class="settings-content">
+                <div id="settingsMain"></div>
+                <div class="save-bar" id="saveBar">
+                  <span class="muted sm">Changes apply to the next meeting.</span>
+                  <button class="btn primary" id="btnSaveSettings" type="button">Save changes</button>
                 </div>
               </div>
-            </aside>
-          </div>
-
-          <!-- 底部悬浮区：字幕条 + 精简控制坞 -->
-          <div class="live-dock-wrap">
-            <div class="subtitle-bar hidden" id="subtitleBar"></div>
-            <div class="live-bar">
-              <div class="audio-pill">
-                <svg viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg>
-                <span id="barDevice">会议音频：已连接</span>
-                <span class="rec-state-inline"><i></i><b id="barState">实时转写中</b></span>
-              </div>
-              <button class="dock-pause-btn" id="btnPause" title="暂停 / 继续">
-                <svg viewBox="0 0 24 24" id="icoPause"><path d="M9 6v12M15 6v12"/></svg>
-                <span id="lblPause">暂停</span>
-              </button>
-              <span class="dock-sep"></span>
-              <div class="bar-right">
-                <button class="dock-btn" id="btnMicToggle" title="切换麦克风静音">
-                  <svg viewBox="0 0 24 24" id="icoMic"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
-                  <span id="lblMicToggle">麦克风</span>
-                </button>
-                <button class="dock-btn" id="btnSubtitle">
-                  <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 15h4M13 15h4"/></svg>
-                  <span>显示字幕</span>
-                </button>
-              </div>
             </div>
           </div>
-        </div>
+        </section>
 
-        <!-- 结束：后处理 -->
-        <div id="live-done" class="hidden">
-          <div class="card done-card">
-            <div class="done-icon"><svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></div>
-            <h2 id="doneTitle">会议已结束</h2>
-            <p class="muted" id="doneMsg">正在生成文字稿和会议纪要…</p>
-            <div class="progress"><div class="progress-fill" id="doneProgress"></div></div>
-            <div class="done-actions">
-              <button class="btn primary" id="btnViewNotes">查看会议纪要</button>
-              <button class="btn ghost" id="btnNewMeeting">开始新会议</button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ============ 会议纪要 ============ -->
-      <section class="view hidden" id="view-notes">
-        <div class="page-head">
-          <div class="page-title-stack">
-            <h2>会议纪要</h2>
-            <a href="#history" class="back-archive">返回会议记录</a>
-          </div>
-          <div class="page-tools">
-            <select id="notesSessionSel" class="notes-switcher hidden" title="切换会议"></select>
-          </div>
-        </div>
-        <div class="notes-wrap" id="notesWrap"></div>
-      </section>
-
-      <!-- ============ 会议记录 ============ -->
-      <section class="view hidden" id="view-history">
-        <div class="page-head">
-          <div class="page-title-stack">
-            <h2>会议记录</h2>
-          </div>
-          <div class="page-tools">
-            <button class="btn outline sm" id="btnHistImport">导入音频</button>
-            <button class="btn ghost sm" id="btnHistTrash">回收站 <span id="trashBadge"></span></button>
-          </div>
-        </div>
-        <div class="history-wrap">
-          <div class="card history-list-card">
-            <div class="search-box">
-              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-              <input id="histSearch" placeholder="搜索会议（名称、参会人、关键词…）" />
-            </div>
-            <div class="filter-row">
-              <select id="histSort">
-                <option value="recent">最近优先</option>
-                <option value="duration">时长优先</option>
-                <option value="title">名称排序</option>
-              </select>
-              <button class="btn ghost sm" id="btnHistRefresh">刷新</button>
-            </div>
-            <div class="hist-count" id="histCount">共 0 条会议记录</div>
-            <div class="hist-list" id="histList"></div>
-            <div class="pager" id="histPager"></div>
-          </div>
-          <div class="card history-detail-card" id="histDetail">
-            <div class="empty-hint">从左侧选择一场会议查看详情</div>
-          </div>
-        </div>
-      </section>
-
-      <section class="view hidden" id="view-followups">
-        <div class="page-head"><h2>待跟进</h2><div class="page-tools">
-          <select id="followupFilter" aria-label="事项状态"><option value="open">待跟进与进行中</option><option value="closed">已结案</option></select>
-          <button class="btn primary sm" id="addFollowup">新建事项</button>
-        </div></div>
-        <div class="card kb-card" id="followupList"></div>
-      </section>
-      <!-- ============ 知识库 ============ -->
-      <section class="view hidden" id="view-kb">
-        <div class="page-head"><h2>知识库</h2>
-            <div class="page-tools"><button class="btn primary sm" id="uploadMaterials">上传文档</button>
-            <input type="file" id="wikiFiles" accept=".md,.markdown,.txt" multiple hidden>
-            <button class="btn ghost sm" id="importMaterial">粘贴资料</button>
-            <button class="btn ghost sm" id="browseMaterials">查看原始资料</button></div>
-        </div>
-        <small id="uploadStatus" role="status">支持 UTF-8 Markdown 和 TXT，可多选，每份最多 2 MB。</small>
-        <div class="kb-wrap">
-          <div class="card kb-card"><h3>检索知识</h3>
-            <label class="field"><span class="field-label">检索范围</span><select id="wikiKind">
-              <option value="">全部</option><option value="question">提问方法</option>
-              <option value="case">问题与解决</option><option value="person">人物思路</option>
-            </select></label>
-            <p class="muted">可按主题搜索知识页和原文，点结果查看原始出处。</p>
-            <div class="search-box big">
-              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-              <input id="kbSearch" placeholder="输入关键词，例如：数字化平台" />
-              <button class="btn primary sm" id="btnKbSearch">搜索</button>
-            </div>
-            <div class="kb-hits" id="kbHits"></div>
-          </div>
-          <div class="card kb-card">
-            <h3>向知识库提问</h3>
-            <p class="muted">优先引用相关知识页和原发言；无匹配时参考最近的会议。</p>
-            <div class="kb-chat" id="kbChat"></div>
-            <div class="kb-input">
-              <input id="kbQuestion" placeholder="例如：上周提到的风险有哪些？" />
-              <button class="btn primary sm" id="btnKbAsk">提问</button>
-            </div>
-          </div>
-        </div>
-        <details class="card panel settings-detail" id="wikiManage">
-          <summary>后台归纳与来源范围</summary>
-            <label class="field"><span class="field-label">归纳方式</span><select id="wikiMode">
-              <option value="off">关闭自动整理</option><option value="local">仅在本地建立索引</option>
-              <option value="learn">自动归纳并建立索引</option>
-            </select></label>
-            <p class="muted">自动归纳会把纳入范围的会议文字稿和导入资料发给所选 AI 模型，会中追问也会参考相关历史。仅本地索引可离线使用。</p>
-            <details id="wikiSources"><summary>选择纳入的会议与资料</summary>
-              <div id="wikiSourceList" class="wiki-sources"></div></details>
-            <button class="btn outline sm" id="wikiSave">应用</button>
-            <span class="muted" id="wikiStatus" role="status"></span>
-            <div id="wikiLearning" class="wiki-learning">
-              <strong>后台归纳</strong><span id="wikiLearnState" role="status"></span>
-              <div class="inline" id="wikiLearnKinds">
-                <button class="btn outline sm" data-kind="question">提问方法</button>
-                <button class="btn outline sm" data-kind="case">问题与解决</button>
-                <button class="btn outline sm" data-kind="person">人物思路</button>
-              </div><small class="muted" id="wikiLearnTime"></small>
-            </div>
-        </details>
-      </section>
-
-      <!-- ============ 设置 ============ -->
-      <section class="view hidden" id="view-settings">
-        <div class="settings-wrap">
-          <header class="settings-head">
-            <div class="page-head"><h2>设置</h2>
-              <button class="btn primary sm" id="btnSaveSettings" hidden>保存设置</button></div>
-            <nav class="settings-nav" id="settingsNav" aria-label="设置分类"></nav>
-          </header>
-          <div class="settings-main" id="settingsMain"></div>
-        </div>
-      </section>
-
-    </main>
+      </main>
+    </div>
   </div>
 </div>
 
+<div id="menuRoot"></div>
 <div id="modalRoot"></div>
 <div id="toast"></div>
 <script src="/app.js"></script>

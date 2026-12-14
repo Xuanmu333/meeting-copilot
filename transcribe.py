@@ -284,7 +284,7 @@ SUMMARY_PROMPT = """你是一位专业的会议纪要助理。下面是一场会
 
 def summarize(client: LLMClient, utts: list[dict]) -> str:
     if not client.enabled:
-        raise RuntimeError("LLM 未配置")
+        raise RuntimeError("No AI model configured")
     text = transcript_text(utts)
     if len(text) <= client.max_input_chars:
         return client.chat([
@@ -329,8 +329,8 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
     hotwords = hotword_list(cfg, extra_hotwords)
     prompt = build_prompt(cfg, extra_hotwords)
     spk_cfg = cfg.get("speakers", {})
-    mic_label = spk_cfg.get("mic_label", "我")
-    remote_prefix = spk_cfg.get("remote_prefix", "远端")
+    mic_label = spk_cfg.get("mic_label", "Me")
+    remote_prefix = spk_cfg.get("remote_prefix", "Speaker ")
     if num_speakers is None:
         num_speakers = int(cfg.get("diarization", {}).get("num_speakers", -1))
 
@@ -349,9 +349,9 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         if only_track:
             tracks = {k: v for k, v in tracks.items() if k == only_track}
         if not tracks:
-            raise RuntimeError("会话目录里没有可处理的音轨")
+            raise RuntimeError("No audio tracks to process in this meeting folder")
 
-    say("加载识别引擎…")
+    say("Loading speech engine…")
     engine = create_engine(cfg, backend, model_override)
     if hasattr(engine, "set_prompt"):
         engine.set_prompt(prompt)
@@ -365,7 +365,7 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         audio, sr = read_wav_float(path)
         loaded[name] = (audio, sr)
         a16 = resample(audio, sr, 16000)
-        say(f"识别音轨 {name}（{len(audio) / sr / 60:.1f} 分钟）…")
+        say(f"Transcribing {name} track ({len(audio) / sr / 60:.1f} min)…")
 
         segs = run_asr(engine, a16)
         if not segs:
@@ -375,7 +375,7 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         if name == "mic" and not cfg.get("diarization", {}).get("diarize_mic", False):
             diar, label_map, default_label = [], {}, mic_label
         else:
-            say(f"区分 {name} 轨的说话人…")
+            say(f"Identifying speakers on {name} track…")
             diar = diarize(a16, cfg, num_speakers)
             # 按首次出现顺序命名：A/B/C…
             order: dict[int, str] = {}
@@ -383,7 +383,7 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
                 if spk not in order:
                     order[spk] = f"{remote_prefix}{chr(ord('A') + len(order) % 26)}"
             label_map = order
-            default_label = f"{remote_prefix}?" if diar else f"{remote_prefix}"
+            default_label = f"{remote_prefix}?" if diar else (remote_prefix.strip() or remote_prefix)
 
         pauses = (meta.get("tracks", {}).get(name, {}) or {}).get("pauses") if not single_file else None
         utts = build_utterances(segs, diar, label_map, default_label, pauses)
@@ -392,7 +392,7 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         all_utts.extend(utts)
 
     if not all_utts:
-        raise RuntimeError("没有识别到任何语音内容")
+        raise RuntimeError("No speech was detected")
 
     all_utts.sort(key=lambda u: u["start"])
     warning = ""
@@ -401,17 +401,17 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         try:
             all_utts = refine_turns(all_utts, loaded, api_key(cfg), say)
         except RuntimeError as e:
-            warning = f"GPT 精修未完成，已使用本地文字稿。{e}"
+            warning = f"GPT refinement didn't finish; using the local transcript. {e}"
             say(warning)
     meta["duration"] = max(u["end"] for u in all_utts)
 
     client = LLMClient(cfg)
     if do_correct and cfg.get("llm", {}).get("correct_terms", True) and hotwords:
-        say("按热词表纠错…")
+        say("Correcting with hotword list…")
         n = correct_terms(client, all_utts, hotwords)
-        say(f"热词纠错：修正 {n} 处")
+        say(f"Hotword correction: {n} fixes")
 
-    say("生成文字稿…")
+    say("Writing transcript…")
     transcript_path = os.path.join(session_dir, "transcript.md")
     with open(os.path.join(session_dir, "transcript.json"), "w", encoding="utf-8") as f:
         json.dump({"meta": meta, "hotwords": hotwords, "utterances": all_utts},
@@ -419,7 +419,7 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
     write_transcript_md(transcript_path, all_utts, meta)
 
     if mix and "sys" in loaded and "mic" in loaded:
-        say("生成试听混音…")
+        say("Creating preview mix…")
         make_mixed(*loaded["sys"], *loaded["mic"], os.path.join(session_dir, "mixed.wav"))
 
     summary_text = ""
@@ -427,16 +427,16 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
     summary_error = None
     if do_summary:
         if not client.enabled:
-            summary_error = "未配置 LLM，跳过总结（config.json 的 llm 部分）"
+            summary_error = "No AI model configured; skipped notes (see the llm section of config.json)"
             LOG.warning("%s", summary_error)
         else:
-            say("生成会议纪要（调用 LLM，通常 10~60 秒）…")
+            say("Generating meeting notes (AI model, usually 10–60 s)…")
             try:
                 summary_text = summarize(client, all_utts)
                 with open(summary_path, "w", encoding="utf-8") as f:
                     f.write(f"# 会议纪要\n\n> 生成时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n\n{summary_text}\n")
             except Exception as e:
-                summary_error = f"生成总结失败：{e}"
+                summary_error = f"Couldn't generate notes: {e}"
                 LOG.error("%s", summary_error)
 
     return {

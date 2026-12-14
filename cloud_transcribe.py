@@ -31,20 +31,20 @@ def transcribe_clip(samples, key):
         })
         response = conn.getresponse()
         if response.status != 200:
-            raise RuntimeError(f"OpenAI 返回 HTTP {response.status}")
+            raise RuntimeError(f"OpenAI returned HTTP {response.status}")
         text = json.loads(response.read()).get("text")
         if not isinstance(text, str) or not text.strip():
-            raise RuntimeError("OpenAI 未返回转写文本")
+            raise RuntimeError("OpenAI returned no transcript text")
         return text.strip()
     except (OSError, http.client.HTTPException, ValueError, AttributeError):
-        raise RuntimeError("OpenAI 连接或响应异常") from None
+        raise RuntimeError("OpenAI connection or response error") from None
     finally:
         conn.close()
 
 
 def refine_turns(utterances, tracks, key, progress):
     if not key:
-        raise RuntimeError("请在语音设置中提供 OpenAI API Key")
+        raise RuntimeError("Add an OpenAI API key in speech settings.")
     turns = []
     for u in utterances:
         last = turns[-1] if turns else None
@@ -54,10 +54,10 @@ def refine_turns(utterances, tracks, key, progress):
         else:
             turns.append(dict(u))
     for i, turn in enumerate(turns, 1):
-        progress(f"GPT 正在精修第 {i}/{len(turns)} 段发言…")
+        progress(f"GPT refining segment {i}/{len(turns)}…")
         audio, sr = tracks[turn["track"]]
         clip = audio[max(0, round(turn["start"] * sr)):round(turn["end"] * sr)]
         if not len(clip) or len(clip) > sr * 600:
-            raise RuntimeError("发言片段长度异常")
+            raise RuntimeError("Unexpected segment length")
         turn["text"] = transcribe_clip(resample(clip, sr, 16000), key)
     return turns

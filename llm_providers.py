@@ -4,18 +4,18 @@ from urllib.parse import urlsplit
 
 PROVIDERS = {
     "openai": ("OpenAI", "https://api.openai.com/v1"),
-    "qwen": ("通义千问（百炼北京）", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    "qwen": ("Qwen (Alibaba Bailian, Beijing)", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
     "deepseek": ("DeepSeek", "https://api.deepseek.com"),
     "anthropic": ("Anthropic · Claude", "https://api.anthropic.com/v1"),
     "gemini": ("Google · Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
-    "custom": ("自定义 / 公司网关", ""),
+    "custom": ("Custom / company gateway", ""),
 }
 FIELDS = ("base_url", "model", "proxy", "api_key")
 
 
 def connection(llm, provider):
     if provider not in PROVIDERS:
-        raise ValueError("请选择有效的 AI 服务商")
+        raise ValueError("Choose a valid AI provider.")
     _, url = PROVIDERS[provider]
     source = llm if provider == llm.get("provider", "custom") else llm.get("profiles", {}).get(provider, {})
     return {"base_url": url or source.get("base_url", ""), "model": source.get("model", ""),
@@ -70,7 +70,7 @@ def select_connection(llm, draft):
     if base:
         url = urlsplit(base)
         if url.scheme not in ("https", "http") or not url.hostname or url.username is not None or url.query or url.fragment:
-            raise ValueError("请填写有效的 HTTP(S) 网关地址，密钥请单独填写")
+            raise ValueError("Enter a valid HTTP(S) gateway URL. Put the API key in its own field.")
     if selected["base_url"].rstrip("/") != base:
         selected["api_key"] = ""
     selected["base_url"] = base

@@ -226,7 +226,7 @@ def structured_summary(client: LLMClient, utts: list[dict], *, detail: str = "st
                        progress=None) -> dict:
     """返回结构化纪要 dict；失败抛异常。"""
     if not client.enabled:
-        raise RuntimeError("LLM 未配置（设置 → AI 模型设置）")
+        raise RuntimeError("No AI model configured (Settings → AI model).")
 
     def say(m):
         if progress:
@@ -248,18 +248,18 @@ def structured_summary(client: LLMClient, utts: list[dict], *, detail: str = "st
     text = transcript_text(utts)
 
     if len(text) <= client.max_input_chars:
-        say("正在生成会议纪要…")
+        say("Generating meeting notes…")
         raw = client.chat([{"role": "system", "content": prompt},
                            {"role": "user", "content": text}], max_tokens=4000)
     else:
         # 太长：先分段摘要，再合并成结构化纪要
-        say("文字稿较长，分段摘要后合并…")
+        say("Long transcript: summarizing in parts, then merging…")
         from transcribe import _chunks
         parts = _chunks(utts, client.max_input_chars,
                         lambda u: f"[{fmt_ts(u.get('start', u.get('t', 0)))}] {u.get('speaker', '?')}：{u.get('text', '')}")
         partials = []
         for i, part in enumerate(parts, 1):
-            say(f"分段摘要 {i}/{len(parts)}…")
+            say(f"Summarizing part {i}/{len(parts)}…")
             chunk = "\n".join(
                 f"[{fmt_ts(u.get('start', u.get('t', 0)))}] {u.get('speaker', '?')}：{u.get('text', '')}"
                 for u in part)
@@ -268,7 +268,7 @@ def structured_summary(client: LLMClient, utts: list[dict], *, detail: str = "st
                 {"role": "user", "content": f"片段 {i}/{len(parts)}：\n{chunk}"},
             ], max_tokens=1500))
         merged = "\n\n".join(f"### 片段 {i}\n{p}" for i, p in enumerate(partials, 1))
-        say("正在合并成完整纪要…")
+        say("Merging into full notes…")
         raw = client.chat([{"role": "system", "content": prompt},
                            {"role": "user", "content": f"以下是同一场会议各片段的摘要，请合并成一份完整纪要：\n\n{merged}"}],
                           max_tokens=4000)
@@ -278,7 +278,7 @@ def structured_summary(client: LLMClient, utts: list[dict], *, detail: str = "st
         # 让模型自己修 JSON 语法
         LOG.warning("纪要 JSON 解析失败，尝试让模型修复")
         try:
-            say("纪要格式有误，正在自动修正…")
+            say("Notes format was off; fixing automatically…")
             fixed = client.chat([
                 {"role": "user", "content": (
                     "下面是上一次输出，JSON 语法有问题（可能少了括号或引号）。\n"
@@ -294,7 +294,7 @@ def structured_summary(client: LLMClient, utts: list[dict], *, detail: str = "st
         LOG.warning("JSON 仍解析不了，改用 Markdown 纪要兜底")
         try:
             from transcribe import summarize
-            say("正在用备用格式生成纪要…")
+            say("Generating notes with fallback format…")
             md = summarize(client, utts)
             struct = markdown_to_struct(md)
             struct["raw_text"] = md
@@ -326,35 +326,52 @@ def structured_summary(client: LLMClient, utts: list[dict], *, detail: str = "st
     return out
 
 
+_EXPORT_STATUS_LABELS = {
+    "未开始": "Not started",
+    "进行中": "In progress",
+    "已完成": "Done",
+}
+
+
+def _export_status(val: object) -> str:
+    s = str(val or "").strip()
+    return _EXPORT_STATUS_LABELS.get(s, s or "Not started")
+
+
+def _export_role(val: object) -> str:
+    s = str(val or "").strip()
+    return "Participant" if s in ("", "参会人") else s
+
+
 def struct_to_markdown(s: dict, meta: dict | None = None) -> str:
     meta = meta or {}
-    lines = ["# 会议纪要", ""]
+    lines = ["# Meeting Notes", ""]
     if meta.get("title"):
         lines += [f"**{meta['title']}**", ""]
     if meta.get("started_at"):
-        lines += [f"- 时间：{meta['started_at']}",
-                  f"- 时长：{fmt_ts(meta.get('duration', 0))}", ""]
+        lines += [f"- Started: {meta['started_at']}",
+                  f"- Duration: {fmt_ts(meta.get('duration', 0))}", ""]
     if s.get("overview"):
-        lines += ["## 会议概览", "", s["overview"], ""]
+        lines += ["## Overview", "", s["overview"], ""]
     if s.get("topics"):
-        lines += ["## 关键议题", ""]
+        lines += ["## Key Topics", ""]
         for i, t in enumerate(s["topics"], 1):
-            lines.append(f"{i}. **{t['title']}**：{t['detail']}")
+            lines.append(f"{i}. **{t['title']}**: {t['detail']}")
         lines.append("")
     if s.get("actions"):
-        lines += ["## 行动项", "", "| 行动项 | 负责人 | 截止时间 | 状态 |", "| --- | --- | --- | --- |"]
+        lines += ["## Action Items", "", "| Action Item | Owner | Due | Status |", "| --- | --- | --- | --- |"]
         for a in s["actions"]:
-            lines.append(f"| {a['task']} | {a['owner']} | {a['due']} | {a['status']} |")
+            lines.append(f"| {a['task']} | {a['owner']} | {a['due']} | {_export_status(a.get('status'))} |")
         lines.append("")
     if s.get("decisions"):
-        lines += ["## 会议决议", ""] + [f"- {d}" for d in s["decisions"]] + [""]
+        lines += ["## Decisions", ""] + [f"- {d}" for d in s["decisions"]] + [""]
     if s.get("risks"):
-        lines += ["## 风险 / 问题", ""] + [f"- {r}" for r in s["risks"]] + [""]
+        lines += ["## Risks & Open Issues", ""] + [f"- {r}" for r in s["risks"]] + [""]
     if s.get("participants"):
-        lines += ["## 参会人观点", ""]
+        lines += ["## Speaker Perspectives", ""]
         for p in s["participants"]:
-            lines.append(f"### {p['name']}（{p['role']}）")
-            lines += [f"- {x}" for x in p["points"]] or ["- （无）"]
+            lines.append(f"### {p['name']} ({_export_role(p.get('role'))})")
+            lines += [f"- {x}" for x in p["points"]] or ["- (None)"]
             lines.append("")
     if s.get("raw_text"):
         lines += [s["raw_text"], ""]
@@ -362,49 +379,52 @@ def struct_to_markdown(s: dict, meta: dict | None = None) -> str:
 
 
 def struct_to_slides_html(s: dict, meta: dict | None = None) -> str:
-    """把结构化纪要导出为可离线演示/打印的独立 HTML 幻灯片。"""
+    """Export structured meeting notes as a standalone offline/printable HTML slide deck."""
     import html as _html
 
     meta = meta or {}
     e = lambda x: _html.escape(str(x or ""))
-    title = meta.get("title") or "会议摘要"
-    sub = f"{meta.get('started_at', '')} · {round(float(meta.get('duration', 0)) / 60)} 分钟 · {meta.get('speaker_count', 0)} 人"
+    title = meta.get("title") or "Meeting Summary"
+    mins = round(float(meta.get("duration", 0)) / 60)
+    spk = int(meta.get("speaker_count", 0) or 0)
+    sub = f"{meta.get('started_at', '')} · {mins} min · {spk} {'speaker' if spk == 1 else 'speakers'}"
     slides: list[tuple[str, str, str]] = [
-        (title, sub, f"<p class='lead'>{e(s.get('overview') or '（无概述）')}</p>")
+        (title, sub, f"<p class='lead'>{e(s.get('overview') or '(No overview available)')}</p>")
     ]
     for i, t in enumerate((s.get("topics") or [])[:6], 1):
-        slides.append((f"议题 {i}：{t.get('title', '')}", "", f"<p class='lead'>{e(t.get('detail', ''))}</p>"))
+        slides.append((f"Topic {i}: {t.get('title', '')}", "", f"<p class='lead'>{e(t.get('detail', ''))}</p>"))
     actions = s.get("actions") or []
     if actions:
         rows = "".join(
             f"<tr><td>{i}</td><td>{e(a.get('task'))}</td><td>{e(a.get('owner'))}</td>"
-            f"<td>{e(a.get('due'))}</td><td>{e(a.get('status'))}</td></tr>"
+            f"<td>{e(a.get('due'))}</td><td>{e(_export_status(a.get('status')))}</td></tr>"
             for i, a in enumerate(actions, 1)
         )
-        slides.append(("行动项", f"共 {len(actions)} 项",
-                       f"<table><thead><tr><th>#</th><th>事项</th><th>负责人</th><th>期限</th><th>状态</th></tr></thead><tbody>{rows}</tbody></table>"))
+        cnt_label = f"{len(actions)} {'item' if len(actions) == 1 else 'items'}"
+        slides.append(("Action Items", cnt_label,
+                       f"<table><thead><tr><th>#</th><th>Action Item</th><th>Owner</th><th>Due</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table>"))
     decs = s.get("decisions") or []
     risks = s.get("risks") or []
     if decs or risks:
-        d_html = "".join(f"<li>✓ {e(x)}</li>" for x in decs) or "<li>（无）</li>"
-        r_html = "".join(f"<li>! {e(x)}</li>" for x in risks) or "<li>（无）</li>"
-        slides.append(("决议与风险", "",
-                       f"<div class='cols'><div><h3>会议决议</h3><ul>{d_html}</ul></div>"
-                       f"<div><h3>风险与问题</h3><ul>{r_html}</ul></div></div>"))
+        d_html = "".join(f"<li>✓ {e(x)}</li>" for x in decs) or "<li>(None)</li>"
+        r_html = "".join(f"<li>! {e(x)}</li>" for x in risks) or "<li>(None)</li>"
+        slides.append(("Decisions & Risks", "",
+                       f"<div class='cols'><div><h3>Decisions</h3><ul>{d_html}</ul></div>"
+                       f"<div><h3>Risks &amp; Open Issues</h3><ul>{r_html}</ul></div></div>"))
 
     cards = "\n".join(
-        f"<section class='slide'><div class='page'>第 {idx} / {len(slides)} 页</div>"
+        f"<section class='slide'><div class='page'>Slide {idx} of {len(slides)}</div>"
         f"<h1>{e(st)}</h1>{f'<div class=\"sub\">{e(ss)}</div>' if ss else ''}<div class='body'>{sb}</div></section>"
         for idx, (st, ss, sb) in enumerate(slides, 1)
     )
     return (
-        "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'/>"
-        f"<title>{e(title)} - 摘要幻灯片</title><style>"
-        "*{box-sizing:border-box}body{margin:0;background:#0f172a;color:#0f172a;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;padding:24px}"
-        ".slide{max-width:960px;min-height:540px;margin:0 auto 24px;padding:48px 56px;border-radius:20px;background:linear-gradient(135deg,#ffffff 0%,#f1f5ff 100%);box-shadow:0 18px 50px rgba(0,0,0,.35);display:flex;flex-direction:column;page-break-after:always}"
-        ".page{font-size:13px;color:#64748b;margin-bottom:14px}h1{margin:0 0 12px;font-size:32px;color:#1e293b}.sub{color:#475569;margin-bottom:24px;font-size:16px}"
-        ".lead{font-size:20px;line-height:1.8;color:#334155}.cols{display:grid;grid-template-columns:1fr 1fr;gap:24px}h3{margin:0 0 12px;color:#1d4ed8}ul{margin:0;padding-left:20px;line-height:1.9;font-size:17px}"
-        "table{width:100%;border-collapse:collapse;font-size:16px}th,td{padding:10px 12px;border-bottom:1px solid #cbd5e1;text-align:left}th{background:#e2e8f0}"
+        "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'/>"
+        f"<title>{e(title)} - Summary Slides</title><style>"
+        "*{box-sizing:border-box}body{margin:0;background:#0f172a;color:#0f172a;font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;padding:24px}"
+        ".slide{max-width:960px;min-height:540px;margin:0 auto 24px;padding:48px 56px;border-radius:20px;background:linear-gradient(135deg,#ffffff 0%,#f4f5ff 100%);box-shadow:0 18px 50px rgba(0,0,0,.35);display:flex;flex-direction:column;page-break-after:always}"
+        ".page{font-size:13px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:#64748b;margin-bottom:14px}h1{margin:0 0 12px;font-size:32px;letter-spacing:-.02em;color:#18181b}.sub{color:#52525b;margin-bottom:24px;font-size:15px}"
+        ".lead{font-size:19px;line-height:1.75;color:#27272a}.cols{display:grid;grid-template-columns:1fr 1fr;gap:24px}h3{margin:0 0 12px;color:#4f46e5}ul{margin:0;padding-left:20px;line-height:1.85;font-size:16px}"
+        "table{width:100%;border-collapse:collapse;font-size:15px}th,td{padding:10px 12px;border-bottom:1px solid #e4e4e7;text-align:left}th{background:#f4f4f5;font-weight:600;color:#3f3f46}"
         "@media print{body{background:#fff;padding:0}.slide{box-shadow:none;margin:0;border-radius:0;min-height:100vh}}"
         f"</style></head><body>{cards}</body></html>"
     )
@@ -443,12 +463,12 @@ def live_insights(client: LLMClient, utts: list[dict], limit: int = 6,
                       max_tokens=2000, retries=2)
     obj = extract_json(raw)
     if not isinstance(obj, dict) or not isinstance(obj.get("general_questions"), list):
-        raise ValueError("实时评审返回的数据格式不完整")
+        raise ValueError("Live review returned incomplete data")
 
     def questions(field):
         values = obj.get(field)
         if not isinstance(values, list):
-            raise ValueError("实时评审返回的问题列表格式有误")
+            raise ValueError("Live review returned a malformed question list")
         return list(dict.fromkeys(v.strip() for v in values if isinstance(v, str) and v.strip()))[:5]
 
     detected = obj.get("detected_topic")
@@ -470,7 +490,7 @@ def live_insights(client: LLMClient, utts: list[dict], limit: int = 6,
 
 def summary_email(client: LLMClient, struct: dict, meta: dict) -> str:
     if not client.enabled:
-        raise RuntimeError("LLM 未配置")
+        raise RuntimeError("No AI model configured")
     prompt = (
         "你是会议助理。请根据下面的会议纪要 JSON 写一封会后汇报邮件正文。\n"
         "要求：开头一句结论先行，然后列出关键进展、待办（含负责人和期限）、需要关注的风险；\n"
@@ -483,7 +503,7 @@ def summary_email(client: LLMClient, struct: dict, meta: dict) -> str:
 
 def ask(client: LLMClient, question: str, context: str, history: list[dict] | None = None) -> str:
     if not client.enabled:
-        raise RuntimeError("LLM 未配置")
+        raise RuntimeError("No AI model configured")
     msgs = [{
         "role": "system",
         "content": ("你是会议助手。下面是会议转写/纪要资料，请基于它回答问题。\n"

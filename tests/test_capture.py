@@ -94,7 +94,7 @@ class TestCapture(unittest.TestCase):
         other_input = {"id": "42", "name": "Another mic", "obj": object()}
         with TemporaryDirectory() as root, patch("voice_record.list_devices", return_value=([], [other_input])):
             session = LiveSession({}, title="test", sys_id="__none__", mic_id="17", out_root=root)
-            with self.assertRaisesRegex(RuntimeError, "麦克风"):
+            with self.assertRaisesRegex(RuntimeError, "microphone"):
                 session.start()
             self.assertEqual(list(Path(root).iterdir()), [])
 

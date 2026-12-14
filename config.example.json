@@ -52,8 +52,8 @@
   "hotwords": [],
 
   "speakers": {
-    "mic_label": "我",
-    "remote_prefix": "远端"
+    "mic_label": "Me",
+    "remote_prefix": "Speaker "
   },
 
   "llm": {

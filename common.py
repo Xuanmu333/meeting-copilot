@@ -72,7 +72,7 @@ def safe_join(root: str, *parts: str) -> str:
     root_abs = os.path.abspath(root)
     full = os.path.abspath(os.path.join(root_abs, *parts))
     if os.path.commonpath([root_abs, full]) != root_abs:
-        raise ValueError("非法路径")
+        raise ValueError("Invalid path")
     return full
 
 
@@ -115,24 +115,24 @@ def check_models_status(cfg: dict) -> dict:
             "required": required,
         })
 
-    add("diar_seg", "说话人分割模型 (pyannote)", dia.get("segmentation_model", ""), required=True)
-    add("diar_emb", "声纹识别模型 (ERES2Net)", dia.get("embedding_model", ""), required=True)
+    add("diar_seg", "Speaker segmentation (pyannote)", dia.get("segmentation_model", ""), required=True)
+    add("diar_emb", "Speaker embedding (ERES2Net)", dia.get("embedding_model", ""), required=True)
 
     live = realtime_backend(cfg) if cfg.get("realtime", {}).get("enabled", True) else None
     engines = {backend, live}
     if "qwen3-asr-0.6b" in engines:
-        items.append({"key": "asr_qwen", "label": "千问 Qwen3-ASR-0.6B", "path": QWEN_ASR_DIR,
+        items.append({"key": "asr_qwen", "label": "Qwen3-ASR-0.6B", "path": QWEN_ASR_DIR,
                       "exists": all(os.path.isfile(os.path.join(resolve_path(QWEN_ASR_DIR), f))
                                     for f in QWEN_ASR_FILES), "required": True})
     if engines.intersection(("sensevoice", "sense_voice", "sv")):
         if backend in ("sensevoice", "sense_voice", "sv"):
-            add("asr_model", "SenseVoice 精修模型", asr.get("sensevoice_model", ""))
+            add("asr_model", "SenseVoice (post-meeting)", asr.get("sensevoice_model", ""))
         if live in ("sensevoice", "sense_voice", "sv"):
-            add("asr_rt", "SenseVoice 实时模型", asr.get("sensevoice_model_realtime") or asr.get("sensevoice_model", ""))
-        add("asr_tokens", "SenseVoice 词表", asr.get("sensevoice_tokens", ""), required=True)
+            add("asr_rt", "SenseVoice (realtime)", asr.get("sensevoice_model_realtime") or asr.get("sensevoice_model", ""))
+        add("asr_tokens", "SenseVoice tokens", asr.get("sensevoice_tokens", ""), required=True)
     if engines.intersection(("paraformer", "pf")):
-        add("asr_model", "Paraformer 识别模型", asr.get("paraformer_model", ""), required=True)
-        add("asr_tokens", "Paraformer 词表", asr.get("paraformer_tokens", ""), required=True)
+        add("asr_model", "Paraformer model", asr.get("paraformer_model", ""), required=True)
+        add("asr_tokens", "Paraformer tokens", asr.get("paraformer_tokens", ""), required=True)
     if engines.intersection(("whisper", "fw", "faster-whisper")):
         root = resolve_path(asr.get("download_root", "models/whisper"))
         name = asr.get("model", "large-v3-turbo")
@@ -144,7 +144,7 @@ def check_models_status(cfg: dict) -> dict:
                     break
         items.append({
             "key": "asr_model",
-            "label": f"Whisper 模型 ({name})",
+            "label": f"Whisper model ({name})",
             "path": asr.get("download_root", "models/whisper"),
             "exists": found,
             "required": True,
@@ -211,7 +211,7 @@ def read_wav_float(path: str) -> tuple[np.ndarray, int]:
         n = wf.getnframes()
         sw = wf.getsampwidth()
         if sw != 2:
-            raise ValueError(f"{path}: 仅支持 16-bit WAV，当前 {sw * 8} bit")
+            raise ValueError(f"{path}: only 16-bit WAV is supported (got {sw * 8}-bit)")
         raw = wf.readframes(n)
     data = np.frombuffer(raw, dtype=np.int16)
     if ch > 1:
@@ -352,7 +352,7 @@ class LLMClient:
     def chat(self, messages: list[dict], max_tokens: int = 2000,
              temperature: float | None = None, retries: int = 3) -> str:
         if not self.enabled:
-            raise RuntimeError("请在 AI 模型设置中填写模型名称和对应服务商的 API Key")
+            raise RuntimeError("Enter a model name and the provider's API key in AI model settings.")
         payload = {
             "model": self.model,
             "messages": messages,
@@ -384,7 +384,7 @@ class LLMClient:
                 if self.anthropic:
                     text = "\n".join(block["text"] for block in body["content"] if block.get("type") == "text").strip()
                     if not text:
-                        raise ValueError("模型返回空内容")
+                        raise ValueError("The model returned an empty response")
                     return text
                 msg = body["choices"][0]["message"]
                 text = (msg.get("content") or "").strip()
@@ -393,7 +393,7 @@ class LLMClient:
                     text = (msg.get("reasoning_content") or "").strip()
                 if text:
                     return text
-                last_err = RuntimeError("模型返回空内容")
+                last_err = RuntimeError("The model returned an empty response")
             except urllib.error.HTTPError as e:
                 detail = ""
                 try:
@@ -405,4 +405,4 @@ class LLMClient:
                 last_err = e
             if attempt < retries - 1:
                 time.sleep(2 * (attempt + 1))
-        raise RuntimeError(f"LLM 调用失败：{last_err}")
+        raise RuntimeError(f"AI model request failed: {last_err}")

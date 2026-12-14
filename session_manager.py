@@ -26,8 +26,8 @@ LOG = get_logger("session")
 PALETTE = ["#8b7cf6", "#3b82f6", "#34c38f", "#f59e42", "#f472b6", "#6366f1", "#14b8a6", "#ef4444"]
 
 SILENT_MSG = {
-    "mic": "麦克风一直没有信号：对着耳机/麦克风说话试试，或在设置里换一个麦克风",
-    "sys": "系统声音一直没有信号：远端可能静音，或回环设备选错了",
+    "mic": "No microphone signal. Try speaking into your headset or mic, or pick another microphone in Settings.",
+    "sys": "No system audio signal. Remote participants may be muted, or the wrong loopback device is selected.",
 }
 
 
@@ -54,7 +54,7 @@ class LiveSession:
                  out_root: str, realtime_enabled: bool = True,
                  live_insights_enabled: bool = True):
         self.cfg = cfg
-        self.title = (title or "").strip() or time.strftime("会议 %m-%d %H:%M")
+        self.title = (title or "").strip() or time.strftime("Meeting %b %d, %H:%M")
         self.out_root = out_root
         self.realtime_enabled = realtime_enabled
         self.live_insights_enabled = live_insights_enabled
@@ -77,7 +77,7 @@ class LiveSession:
         self.ended_at: float | None = None
         self.paused = False
         self.mic_muted = False
-        self.status = "准备中"
+        self.status = "Preparing"
         self.error: str | None = None
         self.warnings: list[str] = []
 
@@ -116,10 +116,10 @@ class LiveSession:
             for device in devices:
                 if device["id"] == selected:
                     return device
-            raise RuntimeError(f"所选的{label}设备已不可用，请重新选择设备")
+            raise RuntimeError(f"The selected {label} device is no longer available. Choose another device.")
 
-        self.sys_dev = resolve(loopbacks, self.sys_id, "speaker", "系统声音")
-        self.mic_dev = resolve(mics, self.mic_id, "microphone", "麦克风")
+        self.sys_dev = resolve(loopbacks, self.sys_id, "speaker", "system audio")
+        self.mic_dev = resolve(mics, self.mic_id, "microphone", "microphone")
         return loopbacks, mics
 
     # ------------------------------------------------------------ 生命周期
@@ -127,7 +127,7 @@ class LiveSession:
     def start(self):
         loopbacks, mics = self._resolve_devices()
         if self.sys_dev is None and self.mic_dev is None:
-            raise RuntimeError("没有可用的音频设备（系统声音和麦克风都没找到）")
+            raise RuntimeError("No audio devices available (no system audio or microphone found).")
         os.makedirs(self.session_dir, exist_ok=True)
 
         from voice_record import Recorder
@@ -148,7 +148,7 @@ class LiveSession:
                 self.track_names[n] = getattr(t.device, "name", "")
             except Exception:
                 self.track_names[n] = ""
-        self.status = "实时转写中" if self.realtime_enabled else "录音中（未开实时转写）"
+        self.status = "Live transcribing" if self.realtime_enabled else "Recording (live transcription off)"
         if self.rt is not None:
             self.rt.start()
 
@@ -173,8 +173,8 @@ class LiveSession:
                 elif item.get("type") == "status":
                     self.status = item.get("text", self.status)
             if self.rt.error:
-                self.warnings = [w for w in self.warnings if not w.startswith("实时转写不可用")]
-                self.warnings.append(f"实时转写不可用：{self.rt.error}")
+                self.warnings = [w for w in self.warnings if not w.startswith("Live transcription unavailable")]
+                self.warnings.append(f"Live transcription unavailable: {self.rt.error}")
         # 2) 电平与静音告警
         if self.recorder is not None:
             now = time.time()
@@ -245,7 +245,7 @@ class LiveSession:
                     res["detected_topic"] = ""
                 self.insights = res
         except Exception:
-            self.review_error = "生成失败，请检查 AI 模型连接后刷新。"
+            self.review_error = "Generation failed. Check the AI model connection and refresh."
         finally:
             with self._lock:
                 self._insights_running = False
@@ -264,7 +264,7 @@ class LiveSession:
                     "label": label,
                     "name": self.name_map.get(label, label),
                     "color": PALETTE[self._color_idx % len(PALETTE)],
-                    "role": "主持人" if not self.speakers else "",
+                    "role": "Host" if not self.speakers else "",
                     "seconds": 0.0,
                 }
                 self._color_idx += 1
@@ -280,7 +280,7 @@ class LiveSession:
 
     # ------------------------------------------------------------ 操作
 
-    def mark(self, label: str = "重点") -> dict:
+    def mark(self, label: str = "Highlight") -> dict:
         t = self.elapsed()
         m = {"t": round(t, 2), "label": label}
         with self._lock:
@@ -296,7 +296,7 @@ class LiveSession:
         self.paused = bool(paused)
         if self.recorder is not None:
             self.recorder.set_pause(self.paused)
-        self.status = "已暂停" if self.paused else ("实时转写中" if self.realtime_enabled else "录音中")
+        self.status = "Paused" if self.paused else ("Live transcribing" if self.realtime_enabled else "Recording")
 
     def set_mic_muted(self, muted: bool):
         self.mic_muted = bool(muted)
@@ -358,7 +358,7 @@ class LiveSession:
     def stop(self) -> str:
         if self.recorder is None:
             return self.session_dir
-        self.status = "正在保存录音…"
+        self.status = "Saving recording…"
         self._stop_evt.set()
         try:
             self.recorder.stop()
@@ -373,7 +373,7 @@ class LiveSession:
             except Exception as e:
                 LOG.warning("停止实时转写出错：%s", e)
         self.ended_at = time.time()
-        self.status = "录音已保存，正在生成纪要…"
+        self.status = "Recording saved. Generating notes…"
         self._save_sidecar()
         self.post["running"] = True
         threading.Thread(target=self._post_process, daemon=True).start()
@@ -412,9 +412,9 @@ class LiveSession:
             llm_cfg = self.cfg.get("llm", {})
             client = LLMClient(self.cfg)
             if not auto_summary:
-                say("文字稿已生成（设置中已关闭自动生成纪要）")
+                say("Transcript ready (auto notes are off in Settings)")
             elif client.enabled:
-                say("正在生成会议纪要…")
+                say("Generating meeting notes…")
                 struct = structured_summary(
                     client, utts,
                     detail=llm_cfg.get("detail", "standard"),
@@ -432,7 +432,7 @@ class LiveSession:
                                                                                     time.localtime(self.started_at)),
                                                         "duration": self.elapsed()}))
             else:
-                self.post["error"] = "未配置 LLM，只生成了文字稿（设置 → AI 模型设置）"
+                self.post["error"] = "No AI model configured, so only the transcript was created (Settings → AI model)."
             self.post["done"] = True
         except Exception as e:
             LOG.error("会后处理失败：%s", e)

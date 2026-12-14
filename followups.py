@@ -29,25 +29,25 @@ def _db(root):
 
 def _text(value, limit, required=False):
     if not isinstance(value, str) or len(value) > limit or (required and not value.strip()):
-        raise ValueError("请填写有效的事项或跟进内容")
+        raise ValueError("Enter a valid item or follow-up note.")
     return value.strip()
 
 
 def _due(value):
     if not isinstance(value, str):
-        raise ValueError("提醒日期格式无效")
+        raise ValueError("Invalid reminder date format.")
     try:
         return date.fromisoformat(value).isoformat() if value else ""
     except ValueError:
-        raise ValueError("请填写有效的提醒日期") from None
+        raise ValueError("Enter a valid reminder date.") from None
 
 
 def validate_session(root, sid):
     if not isinstance(sid, str):
-        raise ValueError("无效的来源会议")
+        raise ValueError("Invalid source meeting.")
     if sid and (sid.startswith(".") or "/" in sid or "\\" in sid
                 or not (Path(root) / sid).is_dir() or (Path(root) / sid).is_symlink()):
-        raise ValueError("来源会议不存在")
+        raise ValueError("Source meeting not found.")
     return sid
 
 
@@ -85,7 +85,7 @@ def from_summary(directory, summary):
 
 def change(root, item_id, version, state, note, owner="", due="", sid=""):
     if state not in ("active", "closed"):
-        raise ValueError("无效的跟进状态")
+        raise ValueError("Invalid follow-up status.")
     note = _text(note, 5000, True)
     sid = validate_session(root, sid)
     with closing(_db(root)) as db, db:
@@ -93,7 +93,7 @@ def change(root, item_id, version, state, note, owner="", due="", sid=""):
                                 WHERE id=? AND version=? AND state!='closed'""",
                              (state, _text(owner, 100), _due(due), item_id, version))
         if not changed.rowcount:
-            raise ValueError("事项已变更，请刷新后查看")
+            raise ValueError("This item has changed. Refresh to see the latest.")
         db.execute("INSERT INTO updates VALUES (?,?,?,?,?,?)",
                    (item_id, version+1, state, note, sid, time.time()))
 

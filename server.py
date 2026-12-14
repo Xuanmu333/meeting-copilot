@@ -90,9 +90,9 @@ class App:
         if "cloud_refine" in asr:
             enabled = asr["cloud_refine"]
             if not isinstance(enabled, bool):
-                raise ValueError("请选择有效的精修方式")
+                raise ValueError("Choose a valid refinement option.")
             if enabled and not (session_key or transcription_key(self.cfg)):
-                raise ValueError("请先填写 OpenAI API Key 或设置 OPENAI_API_KEY")
+                raise ValueError("Enter an OpenAI API key or set OPENAI_API_KEY first.")
             put("asr", "cloud_refine", enabled)
         for k in ("backend", "language", "cpu_threads"):
             if k in asr and asr[k] is not None:
@@ -111,7 +111,7 @@ class App:
         rt = patch.get("realtime") or {}
         if "backend" in rt:
             if rt["backend"] not in ("qwen3-asr-0.6b", "sensevoice", "whisper", "paraformer"):
-                raise ValueError("请选择有效的实时转写引擎")
+                raise ValueError("Choose a valid realtime transcription engine.")
             put("realtime", "backend", rt["backend"])
         for k in ("enabled", "speaker_threshold", "max_segment_seconds", "min_silence_seconds"):
             if k in rt and rt[k] is not None:
@@ -259,8 +259,10 @@ def session_meta(d: str) -> dict:
     if duration <= 0 and utts:
         duration = max(u["end"] for u in utts)
     devices = [t.get("device", "") for t in tracks.values() if t.get("device")]
-    source = sj.get("source") or "本机录音"
-    if source == "本机录音" and any("Teams" in x for x in devices):
+    source = sj.get("source") or "Local recording"
+    # 旧会议里存的是中文来源名，统一成英文显示
+    source = {"本机录音": "Local recording", "本地导入": "Imported"}.get(source, source)
+    if source == "Local recording" and any("Teams" in x for x in devices):
         source = "Microsoft Teams"
     attachments = _attachments_of(d, name)
     return {
@@ -279,7 +281,7 @@ def session_meta(d: str) -> dict:
         "language": sj.get("language") or APP.cfg.get("asr", {}).get("language", "auto"),
         "source": source,
         "devices": devices,
-        "tags": sj.get("tags") or ["会议"],
+        "tags": sj.get("tags") or ["Meeting"],
         "preview": (utts[0]["text"][:40] if utts else ""),
     }
 
@@ -371,11 +373,11 @@ def list_trash() -> list[dict]:
 
 def import_audio_session(title: str, filename: str, raw: bytes, auto_process: bool = True) -> dict:
     if len(raw) > MAX_UPLOAD_BYTES:
-        raise ValueError(f"文件过大（上限 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB）")
+        raise ValueError(f"File is too large (max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
     ext = os.path.splitext(filename or "")[1].lower()
     if ext not in AUDIO_EXT:
-        raise ValueError(f"仅支持音频格式：{', '.join(AUDIO_EXT)}")
-    base_title = (title or "").strip() or os.path.splitext(os.path.basename(filename))[0] or time.strftime("导入音频 %m-%d %H:%M")
+        raise ValueError(f"Supported audio formats: {', '.join(AUDIO_EXT)}")
+    base_title = (title or "").strip() or os.path.splitext(os.path.basename(filename))[0] or time.strftime("Imported audio %b %d, %H:%M")
     stamp = time.strftime("%Y%m%d-%H%M%S")
     safe = "".join(ch for ch in base_title if ch.isascii() and (ch.isalnum() or ch in "-_ "))[:40].strip().replace(" ", "_")
     sid = f"{stamp}_{safe}" if safe else f"{stamp}_import"
@@ -393,7 +395,7 @@ def import_audio_session(title: str, filename: str, raw: bytes, auto_process: bo
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             shutil.rmtree(d, ignore_errors=True)
-            raise RuntimeError("非 WAV 音频需要系统安装 ffmpeg 才能转码；请先转为 .wav 或安装 ffmpeg")
+            raise RuntimeError("Non-WAV audio needs ffmpeg to convert. Convert the file to .wav or install ffmpeg.")
         try:
             subprocess.run(
                 [ffmpeg, "-y", "-i", raw_path, "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", wav_path],
@@ -401,7 +403,7 @@ def import_audio_session(title: str, filename: str, raw: bytes, auto_process: bo
             )
         except Exception as e:
             shutil.rmtree(d, ignore_errors=True)
-            raise RuntimeError(f"音频转码失败：{e}")
+            raise RuntimeError(f"Audio conversion failed: {e}")
 
     import wave as _wave
     try:
@@ -411,7 +413,7 @@ def import_audio_session(title: str, filename: str, raw: bytes, auto_process: bo
             seconds = round(frames / sr, 3) if sr else 0.0
     except Exception as e:
         shutil.rmtree(d, ignore_errors=True)
-        raise ValueError(f"无效的 WAV 文件：{e}")
+        raise ValueError(f"Invalid WAV file: {e}")
 
     sj = {
         "session_dir": d,
@@ -419,8 +421,8 @@ def import_audio_session(title: str, filename: str, raw: bytes, auto_process: bo
         "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "ended_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "final": True,
-        "source": "本地导入",
-        "tags": ["会议", "导入"],
+        "source": "Imported",
+        "tags": ["Meeting", "Imported"],
         "tracks": {
             "sys": {
                 "file": "sys.wav",
@@ -447,7 +449,7 @@ def import_audio_session(title: str, filename: str, raw: bytes, auto_process: bo
 # ------------------------------------------------------------------ 后台任务
 
 def start_job(sid: str, fn):
-    APP.jobs[sid] = {"running": True, "progress": "准备中…", "done": False, "error": None}
+    APP.jobs[sid] = {"running": True, "progress": "Preparing…", "done": False, "error": None}
 
     def run():
         try:
@@ -487,7 +489,7 @@ def reprocess(sid: str, do_summary: bool = True, do_correct: bool = True):
         if do_summary:
             client = LLMClient(cfg)
             if not client.enabled:
-                raise RuntimeError("未配置 LLM（设置 → AI 模型设置）")
+                raise RuntimeError("No AI model configured (Settings → AI model).")
             llm = cfg.get("llm", {})
             struct = structured_summary(
                 client, utts,
@@ -511,14 +513,14 @@ def regenerate_summary(sid: str):
     d = _session_dir(sid)
     utts = _utterances_of(d)
     if not utts:
-        raise RuntimeError("这个会议还没有文字稿，先做一次转写")
+        raise RuntimeError("This meeting has no transcript yet. Transcribe it first.")
 
     def work(say):
         from insights import structured_summary, struct_to_markdown
         cfg = APP.cfg
         client = LLMClient(cfg)
         if not client.enabled:
-            raise RuntimeError("未配置 LLM（设置 → AI 模型设置）")
+            raise RuntimeError("No AI model configured (Settings → AI model).")
         llm = cfg.get("llm", {})
         sj = _read_json(os.path.join(d, "session.json"), {}) or {}
         names = sj.get("speaker_names") or {}
@@ -610,7 +612,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._attachment(path)
             return self._static(path)
         except FileNotFoundError as e:
-            self._err(f"资源不存在：{e}", 404)
+            self._err(f"Not found: {e}", 404)
         except ValueError as e:
             self._err(e, 400)
         except Exception as e:
@@ -625,21 +627,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/wiki/materials/upload":
                 filename = urllib.parse.parse_qs(u.query).get("filename", [""])[0]
                 if not filename.lower().endswith((".md", ".markdown", ".txt")) or any(c in filename for c in ("/", "\\", "\x00", "\r", "\n")):
-                    return self._err("请选择 Markdown 或 TXT 文件")
+                    return self._err("Choose a Markdown or TXT file.")
                 if self.headers.get_content_type() != "application/octet-stream":
-                    return self._err("请以 application/octet-stream 上传文件", 415)
+                    return self._err("Upload the file as application/octet-stream.", 415)
                 size = int(self.headers.get("Content-Length") or 0)
                 if size > 2 * 1024**2:
-                    return self._err("每份文件最多 2 MB", 413)
+                    return self._err("Each file can be up to 2 MB.", 413)
                 if size <= 0:
-                    return self._err("文件为空")
+                    return self._err("The file is empty.")
                 raw = self.rfile.read(size)
                 if len(raw) != size:
-                    return self._err("文件上传不完整")
+                    return self._err("The upload was incomplete.")
                 try:
                     content = raw.decode("utf-8-sig")
                 except UnicodeDecodeError:
-                    return self._err("请上传 UTF-8 编码的文本文件")
+                    return self._err("Upload a UTF-8 encoded text file.")
                 return self._api_post("/api/wiki/materials", {"title": filename, "text": content})
             body = self._body()
             if path.startswith("/api/"):
@@ -647,7 +649,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._api_post(path, body)
             self._err("not found", 404)
         except FileNotFoundError as e:
-            self._err(f"资源不存在：{e}", 404)
+            self._err(f"Not found: {e}", 404)
         except ValueError as e:
             self._err(e, 400)
         except Exception as e:
@@ -845,13 +847,13 @@ class Handler(BaseHTTPRequestHandler):
                 det = session_detail(sid)
                 utts = det.get("utterances") or []
                 text = "\n".join(f"[{fmt_ts(u['start'])}] {u['speaker']}：{u['text']}" for u in utts)
-                data, name, ctype = text.encode("utf-8"), f"{sid}-转写.txt", "text/plain; charset=utf-8"
+                data, name, ctype = text.encode("utf-8"), f"{sid}-transcript.txt", "text/plain; charset=utf-8"
             elif fmt == "slides":
                 from insights import struct_to_slides_html
                 det = session_detail(sid)
                 struct = det.get("summary") or {}
                 data = struct_to_slides_html(struct, det).encode("utf-8")
-                name, ctype = f"{sid}-幻灯片.html", "text/html; charset=utf-8"
+                name, ctype = f"{sid}-slides.html", "text/html; charset=utf-8"
             else:
                 p = os.path.join(d, "summary.md")
                 if os.path.exists(p):
@@ -861,7 +863,7 @@ class Handler(BaseHTTPRequestHandler):
                     from insights import struct_to_markdown
                     data = struct_to_markdown(_read_json(os.path.join(d, "summary.json"), {}) or {},
                                               session_meta(d)).encode("utf-8")
-                name, ctype = f"{sid}-纪要.md", "text/markdown; charset=utf-8"
+                name, ctype = f"{sid}-notes.md", "text/markdown; charset=utf-8"
             qname = urllib.parse.quote(name)
             return self._send(200, data, ctype,
                               {"Content-Disposition": f'attachment; filename="{qname}"; filename*=UTF-8\'\'{qname}'})
@@ -913,8 +915,8 @@ class Handler(BaseHTTPRequestHandler):
                          "speaker_threshold": cfg.get("realtime", {}).get("speaker_threshold", 0.55),
                          "max_segment_seconds": cfg.get("realtime", {}).get("max_segment_seconds", 12),
                          "min_silence_seconds": cfg.get("realtime", {}).get("min_silence_seconds", 0.6)},
-            "speakers": {"mic_label": cfg.get("speakers", {}).get("mic_label", "我"),
-                         "remote_prefix": cfg.get("speakers", {}).get("remote_prefix", "远端")},
+            "speakers": {"mic_label": cfg.get("speakers", {}).get("mic_label", "Me"),
+                         "remote_prefix": cfg.get("speakers", {}).get("remote_prefix", "Speaker ")},
             "hotwords": cfg.get("hotwords", []),
             "ui": cfg.get("ui", {"subtitle": True, "font_size": 15, "auto_summary": True}),
             "info": {"models_size_gb": round(size / (1024 ** 3), 2),
@@ -940,7 +942,7 @@ class Handler(BaseHTTPRequestHandler):
         llm = APP.cfg.get("llm", {}) if llm is None else llm
         base = (llm.get("base_url") or "").rstrip("/")
         if not base:
-            return {"ok": False, "error": "未配置网关地址"}
+            return {"ok": False, "error": "No gateway URL configured"}
         client = LLMClient({"llm": llm})
         try:
             req = urllib.request.Request(base + "/models", headers=client.auth_headers())
@@ -961,7 +963,7 @@ class Handler(BaseHTTPRequestHandler):
                 rows = _utterances_of(_session_dir(sid))
                 index = body["source_index"]
                 if type(index) is not int or not 0 <= index < len(rows):
-                    return self._err("找不到来源发言")
+                    return self._err("Source utterance not found.")
                 quote, start = rows[index]["text"], rows[index]["start"]
             key = followups.add(APP.out_root(), body.get("title"), sid, quote, start,
                                 body.get("owner", ""), body.get("due", ""))
@@ -986,7 +988,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/session/start":
             if APP.session is not None and APP.session.ended_at is None:
-                return self._err("已经有一场会议在进行中")
+                return self._err("A meeting is already in progress.")
             # 录音前把电平探针全部停掉：同一个设备被两个流同时打开会出问题
             with APP.probe_lock:
                 for p in APP.probes.values():
@@ -998,7 +1000,7 @@ class Handler(BaseHTTPRequestHandler):
             title = body.get("title") or ""
             topic = body.get("review_topic", "")
             if not isinstance(topic, str) or len(topic) > 200:
-                return self._err("主题最多 200 个字符")
+                return self._err("Topic can be up to 200 characters.")
             s = LiveSession(
                 APP.cfg, title=title,
                 sys_id=body.get("sys_id"), mic_id=body.get("mic_id"),
@@ -1011,54 +1013,54 @@ class Handler(BaseHTTPRequestHandler):
                 s.start()
             except Exception as e:
                 LOG.error("开始录音失败：%s", e)
-                return self._err(f"开始录音失败：{e}")
+                return self._err(f"Couldn't start recording: {e}")
             APP.session = s
             return self._json({"ok": True, "state": s.snapshot()})
 
         if path == "/api/session/pause":
             if APP.session is None:
-                return self._err("没有进行中的会议")
+                return self._err("No meeting in progress.")
             APP.session.set_pause(bool(body.get("paused", True)))
             return self._json({"ok": True, "state": APP.session.snapshot()})
 
         if path == "/api/session/mic-mute":
             if APP.session is None:
-                return self._err("没有进行中的会议")
+                return self._err("No meeting in progress.")
             APP.session.set_mic_muted(bool(body.get("muted", True)))
             return self._json({"ok": True, "state": APP.session.snapshot()})
 
         if path == "/api/session/insights/refresh":
             if APP.session is None:
-                return self._err("没有进行中的会议")
+                return self._err("No meeting in progress.")
             topic = body.get("topic")
             if topic is not None and (not isinstance(topic, str) or len(topic) > 200):
-                return self._err("主题最多 200 个字符")
+                return self._err("Topic can be up to 200 characters.")
             if body.get("session_id") and body["session_id"] != APP.session.session_id:
-                return self._err("会议已切换，请刷新")
+                return self._err("The meeting has changed. Please refresh.")
             started = APP.session.refresh_insights(topic.strip() if topic is not None else None)
             return self._json({"ok": True, "started": started, "state": APP.session.snapshot()})
 
         if path == "/api/session/mark":
             if APP.session is None:
-                return self._err("没有进行中的会议")
-            m = APP.session.mark(body.get("label") or "重点")
+                return self._err("No meeting in progress.")
+            m = APP.session.mark(body.get("label") or "Highlight")
             return self._json({"ok": True, "marker": m})
 
         if path == "/api/session/speaker/rename":
             if APP.session is None:
-                return self._err("没有进行中的会议")
+                return self._err("No meeting in progress.")
             APP.session.rename_speaker(body.get("label", ""), body.get("name", ""))
             return self._json({"ok": True, "state": APP.session.snapshot()})
 
         if path == "/api/session/speaker/merge":
             if APP.session is None:
-                return self._err("没有进行中的会议")
+                return self._err("No meeting in progress.")
             APP.session.merge_speakers(body.get("src", ""), body.get("dst", ""))
             return self._json({"ok": True, "state": APP.session.snapshot()})
 
         if path == "/api/session/stop":
             if APP.session is None:
-                return self._err("没有进行中的会议")
+                return self._err("No meeting in progress.")
             d = APP.session.stop()
             APP.last_session_dir = d
             return self._json({"ok": True, "dir": d, "state": APP.session.snapshot()})
@@ -1072,11 +1074,11 @@ class Handler(BaseHTTPRequestHandler):
             fn = (body.get("filename") or "").strip()
             b64 = body.get("content_base64") or ""
             if not fn or not b64:
-                return self._err("请先选择一个音频文件")
+                return self._err("Choose an audio file first.")
             try:
                 raw = base64.b64decode(b64)
             except Exception:
-                return self._err("音频文件内容编码无效")
+                return self._err("The audio file encoding is invalid.")
             try:
                 det = import_audio_session(
                     body.get("title") or "", fn, raw,
@@ -1123,7 +1125,7 @@ class Handler(BaseHTTPRequestHandler):
             names = sj.setdefault("speaker_names", {})
             label, name = body.get("label", ""), (body.get("name") or "").strip()
             if not label or not name:
-                return self._err("参数不全")
+                return self._err("Missing parameters.")
             # 更新已有映射：若此前已有旧标签映射到 label，一并改到 name
             for k, v in list(names.items()):
                 if v == label:
@@ -1149,7 +1151,7 @@ class Handler(BaseHTTPRequestHandler):
             d = _session_dir(sid)
             src, dst = (body.get("src") or "").strip(), (body.get("dst") or "").strip()
             if not src or not dst or src == dst:
-                return self._err("参数不全")
+                return self._err("Missing parameters.")
             p = os.path.join(d, "session.json")
             sj = _read_json(p, {}) or {}
             names = sj.setdefault("speaker_names", {})
@@ -1177,13 +1179,13 @@ class Handler(BaseHTTPRequestHandler):
             fn = os.path.basename((body.get("name") or "").strip())
             b64 = body.get("content_base64") or ""
             if not fn or fn.startswith(".") or not b64:
-                return self._err("附件参数无效")
+                return self._err("Invalid attachment parameters.")
             try:
                 raw = base64.b64decode(b64)
             except Exception:
-                return self._err("附件内容编码无效")
+                return self._err("The attachment encoding is invalid.")
             if len(raw) > MAX_ATTACH_BYTES:
-                return self._err(f"附件过大（上限 {MAX_ATTACH_BYTES // (1024 * 1024)} MB）")
+                return self._err(f"Attachment is too large (max {MAX_ATTACH_BYTES // (1024 * 1024)} MB).")
             adir = os.path.join(d, "attachments")
             os.makedirs(adir, exist_ok=True)
             dst = safe_join(adir, fn)
@@ -1197,7 +1199,7 @@ class Handler(BaseHTTPRequestHandler):
             d = _session_dir(sid)
             fn = os.path.basename((body.get("name") or "").strip())
             if not fn:
-                return self._err("文件名无效")
+                return self._err("Invalid file name.")
             adir = os.path.join(d, "attachments")
             full = safe_join(adir, fn)
             if os.path.isfile(full):
@@ -1210,7 +1212,7 @@ class Handler(BaseHTTPRequestHandler):
             d = _session_dir(sid)
             struct = body.get("summary")
             if not isinstance(struct, dict):
-                return self._err("格式不对")
+                return self._err("Invalid format.")
             from insights import struct_to_markdown
             with open(os.path.join(d, "summary.json"), "w", encoding="utf-8") as f:
                 json.dump(struct, f, ensure_ascii=False, indent=2)
@@ -1224,7 +1226,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 d = _session_dir(sid)
             except (FileNotFoundError, ValueError):
-                return self._err("会话不存在", 404)
+                return self._err("Meeting not found.", 404)
             trash = os.path.join(APP.out_root(), ".trash")
             os.makedirs(trash, exist_ok=True)
             dst = os.path.join(trash, f"{sid}-{time.strftime('%H%M%S')}")
@@ -1253,9 +1255,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 src = safe_join(trash, tid)
             except ValueError:
-                return self._err("路径无效", 400)
+                return self._err("Invalid path.", 400)
             if not os.path.isdir(src):
-                return self._err("回收站中不存在该项目", 404)
+                return self._err("This item is not in the trash.", 404)
             # 去掉删除时附加的 -HHMMSS 后缀
             base_id = re.sub(r"-\d{6}$", "", tid) or tid
             dst = safe_join(APP.out_root(), base_id)
@@ -1271,7 +1273,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 src = safe_join(trash, tid)
             except ValueError:
-                return self._err("路径无效", 400)
+                return self._err("Invalid path.", 400)
             if os.path.isdir(src):
                 shutil.rmtree(src, ignore_errors=True)
             return self._json({"ok": True})
@@ -1281,7 +1283,7 @@ class Handler(BaseHTTPRequestHandler):
             from insights import summary_email
             det = session_detail(m.group(1))
             if not det.get("summary"):
-                return self._err("这个会议还没有纪要")
+                return self._err("This meeting has no notes yet.")
             client = LLMClient(APP.cfg)
             text = summary_email(client, det["summary"], det)
             return self._json({"ok": True, "text": text})
@@ -1292,7 +1294,7 @@ class Handler(BaseHTTPRequestHandler):
             det = session_detail(m.group(1))
             utts = det.get("utterances") or []
             if not utts:
-                return self._err("这个会议还没有文字稿")
+                return self._err("This meeting has no transcript yet.")
             from insights import transcript_text
             ctx = transcript_text(utts, limit_chars=int(APP.cfg.get("llm", {}).get("max_input_chars", 24000)))
             if det.get("summary"):
@@ -1326,7 +1328,7 @@ class Handler(BaseHTTPRequestHandler):
             from insights import ask, transcript_text
             q = (body.get("question") or "").strip()
             if not q:
-                return self._err("问题不能为空")
+                return self._err("Question can't be empty.")
             ids = body.get("session_ids") or []
             wiki = self.server.wiki()
             policy = wiki.policy
@@ -1345,13 +1347,13 @@ class Handler(BaseHTTPRequestHandler):
                 if len(ctx_parts) >= 6:
                     break
             if not ctx_parts:
-                return self._err("没有可用的会议资料")
+                return self._err("No meeting content available.")
             if wiki.policy != policy:
-                return self._err("会议范围已更改，请重新提问")
+                return self._err("The meeting scope changed. Please ask again.")
             history = body.get("history") if body.get("scope") == scope else []
             text = ask(LLMClient(APP.cfg), q, "\n\n".join(ctx_parts), history)
             if wiki.policy != policy:
-                return self._err("会议范围已更改，请重新提问")
+                return self._err("The meeting scope changed. Please ask again.")
             return self._json({"ok": True, "text": text, "scope": scope})
 
         # ---- 设备

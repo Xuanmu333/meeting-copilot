@@ -21,7 +21,7 @@ class CloudRefineTests(unittest.TestCase):
             "VOICE_RECORD_CONFIG": str(Path(tmp) / "config.json"), "OPENAI_API_KEY": ""
         }):
             app = server.App()
-            with self.assertRaisesRegex(ValueError, "API Key"):
+            with self.assertRaisesRegex(ValueError, "API key"):
                 app.save_cfg({"asr": {"cloud_refine": True}})
             placeholder = "YOUR_TEST_KEY_HERE"
             app.save_cfg({"asr": {"cloud_refine": True, "session_key": placeholder}})
