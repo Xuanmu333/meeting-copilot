@@ -1,4 +1,4 @@
-/* Carbon to Silicon · Meeting Copilot — front-end (vanilla JS, no framework) */
+/* Meeting Copilot — front-end (vanilla JS, no framework) */
 'use strict';
 
 // =====================================================================
@@ -123,7 +123,7 @@ const KIND_LABEL = { '资料': 'Document', '邮件': 'Email', 'Teams 聊天': 'T
 const SOURCE_LABEL = { '本机录音': 'Local recording', '本地导入': 'Imported' };
 const SPEAKER_LABEL = { '资料原文': 'Source text' };
 const ENGINE_LABEL = {
-  'qwen3-asr-0.6b': 'Qwen3-ASR 0.6B', sensevoice: 'SenseVoice', whisper: 'Whisper', paraformer: 'Paraformer',
+  'qwen3-asr-1.7b': 'Qwen3-ASR 1.7B', 'qwen3-asr-0.6b': 'Qwen3-ASR 0.6B', sensevoice: 'SenseVoice', whisper: 'Whisper', paraformer: 'Paraformer',
 };
 const WIKI_KIND_LABEL = { question: 'Questioning methods', case: 'Problems & solutions', person: "People's approaches" };
 function langLabel(code) {
@@ -393,9 +393,6 @@ function renderHome() {
   $('#homeGreeting').textContent = greeting();
   $('#homeDate').textContent = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
   renderReadiness();
-  renderHomeStats();
-  renderHomeRecent();
-  renderHomeFollowups();
 }
 
 function renderReadiness() {
@@ -427,41 +424,6 @@ function renderReadiness() {
       <span class="ck-text"><b>${esc(title)}</b><span>${title === 'AI model' && tone === 'warn' ? text : esc(text)}</span></span></li>`).join('');
 }
 
-function renderHomeStats() {
-  const sessions = S.sessions || [];
-  const seconds = sessions.reduce((a, s) => a + (s.duration || 0), 0);
-  const withNotes = sessions.filter((s) => s.has_summary).length;
-  const items = (typeof trackedItems !== 'undefined' ? trackedItems : []);
-  const open = items.filter((i) => i.state !== 'closed').length;
-  const today = localDay();
-  const overdue = items.filter((i) => i.state !== 'closed' && i.due && i.due < today).length;
-  const hours = seconds / 3600;
-  $('#homeStats').innerHTML = [
-    ['cal', 'Meetings', sessions.length, ''],
-    ['clock', 'Time captured', hours >= 1 ? hours.toFixed(1) : Math.round(seconds / 60), hours >= 1 ? 'hours' : 'min'],
-    ['spark', 'Notes generated', withNotes, sessions.length ? `of ${sessions.length}` : ''],
-    ['task', 'Open action items', open, overdue ? `${overdue} overdue` : '', overdue ? 'warn' : ''],
-  ].map(([ic, label, value, unit, tone]) => `
-    <div class="stat ${tone || ''}"><div class="stat-label">${ICON[ic]}${esc(label)}</div>
-      <div class="stat-value">${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ''}</div></div>`).join('');
-}
-
-function meetingRow(s) {
-  return `<button class="row-item" data-id="${esc(s.id)}" type="button">
-    <span class="ri-ico">${s.source === 'Imported' || (s.tags || []).includes('导入') ? ICON.upload : ICON.wave}</span>
-    <span class="ri-main"><span class="ri-title">${esc(displayTitle(s.title))}</span>
-      <span class="ri-sub">${esc(fmtDateTime(s.started_at))} · ${esc(fmtDur(s.duration))}</span></span>
-    <span class="ri-end">${avatarStack(s.speakers, 3)}${s.has_summary ? '<span class="badge ok">Notes</span>' : ''}</span>
-  </button>`;
-}
-
-function renderHomeRecent() {
-  const list = (S.sessions || []).slice(0, 5);
-  $('#homeRecent').innerHTML = list.map(meetingRow).join('') ||
-    emptyState('cal', 'No meetings yet', 'Start your first meeting above, or import an existing recording.');
-  $$('#homeRecent .row-item').forEach((b) => (b.onclick = () => openMeeting(b.dataset.id)));
-}
-
 function followupTiming(i) {
   const today = localDay();
   if (!i.due) return ['', 'No date'];
@@ -469,23 +431,6 @@ function followupTiming(i) {
   if (i.due < today) return ['err', 'Overdue · ' + fmtDate(i.due, { year: undefined })];
   if (i.due === today) return ['warn', 'Due today'];
   return ['', fmtDate(i.due, { year: undefined })];
-}
-
-function renderHomeFollowups() {
-  const items = (typeof trackedItems !== 'undefined' ? trackedItems : []).filter((i) => i.state !== 'closed');
-  items.sort((a, b) => (a.due || '9999') < (b.due || '9999') ? -1 : 1);
-  $('#homeFollowups').innerHTML = items.slice(0, 5).map((i) => {
-    const [tone, label] = followupTiming(i);
-    return `<button class="row-item" data-item="${esc(i.id)}" type="button">
-      <span class="ri-ico">${ICON.task}</span>
-      <span class="ri-main"><span class="ri-title">${esc(i.title)}</span>
-        <span class="ri-sub">${esc(i.owner || 'Unassigned')}</span></span>
-      <span class="ri-end"><span class="badge ${tone}">${esc(label)}</span></span></button>`;
-  }).join('') || emptyState('checkCircle', 'You’re all caught up', 'Action items from your meetings will show up here.');
-  $$('#homeFollowups [data-item]').forEach((b) => (b.onclick = () => {
-    const item = trackedItems.find((i) => i.id === b.dataset.item);
-    if (item) followupForm(item);
-  }));
 }
 
 async function loadKbMini() {
@@ -719,7 +664,7 @@ function renderSpeakers(st) {
       return `<i style="height:${h}px"></i>`;
     }).join('');
     return `<div class="speaker-row ${sp.active ? 'active' : ''}">
-      ${avatar(sp.name, sp.color)}
+      ${speakerButton(sp.label, sp.name, sp.color)}
       <div style="min-width:0">
         <div class="spk-name">${esc(speakerLabel(sp.name))} ${sp.active ? `<span class="bars">${bars}</span>` : ''}</div>
         <div class="spk-sub">${sp.active ? '<span class="speaking">Speaking</span>' : esc(sp.role === '主持人' ? 'Host' : (sp.role || 'Participant'))}</div>
@@ -763,7 +708,7 @@ function renderTranscript(st) {
       const sp = spkByLabel[u.speaker] || { name: u.speaker, color: avatarColor(u.speaker) };
       const role = sp.role === '主持人' ? 'Host' : sp.role;
       return `<article class="turn ${u.marked ? 'marked' : ''}">
-        ${avatar(sp.name, sp.color)}
+        ${speakerButton(sp.label || u.speaker, sp.name, sp.color)}
         <div><header><strong>${esc(speakerLabel(sp.name))}</strong>${role ? `<span class="role">${esc(role)}</span>` : ''}
           ${u.marked ? `<span class="mark-flag">${ICON.flag.replace('<svg', '<svg style="width:10px;height:10px"')}Highlight</span>` : ''}
           <time>${clockOf(u.t, S.base)}</time></header>
@@ -862,35 +807,83 @@ function renderDone(st) {
 }
 
 // ---- live speaker management
-function openSpeakerModal() {
-  const st = S.live;
-  if (!st) return;
-  const rows = st.speakers.map((s) => `
-    <div class="spk-edit-row" data-label="${esc(s.label)}">
-      ${avatar(s.name, s.color)}
-      <input type="text" value="${esc(speakerLabel(s.name))}" class="spk-name-input" />
-      <select class="spk-merge"><option value="">Merge into…</option>
-        ${st.speakers.filter((x) => x.label !== s.label).map((x) => `<option value="${esc(x.label)}">${esc(x.name)}</option>`).join('')}
-      </select>
-      <span class="muted sm mono">${ms(s.seconds)}</span>
-    </div>`).join('');
-  openModal(`<h3>Manage speakers</h3>
-    <p class="modal-sub">Renaming updates the live transcript and the final notes. If one person was split into two speakers, merge them.</p>
-    ${rows || emptyState('users', 'No speakers yet', '')}
-    <div class="modal-foot"><button class="btn secondary" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>`);
-  $('#mCancel').onclick = closeModal;
-  $('#mOk').onclick = async () => {
-    for (const row of $$('.spk-edit-row')) {
-      const label = row.dataset.label;
-      const name = $('.spk-name-input', row).value.trim();
-      const merge = $('.spk-merge', row).value;
-      const orig = st.speakers.find((x) => x.label === label);
-      if (name && orig && name !== orig.name && name !== speakerLabel(orig.name)) await api('/api/session/speaker/rename', { label, name }).catch((e) => toast(e.message, true));
-      if (merge) await api('/api/session/speaker/merge', { src: label, dst: merge }).catch((e) => toast(e.message, true));
-    }
-    closeModal(); pollState(); toast('Speakers updated');
-  };
+function speakerButton(label, name, color) {
+  return `<button type="button" class="voice-avatar" data-voice="${esc(label)}" title="Listen and identify" aria-label="Identify ${esc(name)}">${avatar(name, color)}</button>`;
 }
+
+function manageVoices(meeting, live, selected) {
+  const speakers = meeting.speakers.map(s => ({ ...s, key: live ? s.label : s.name }));
+  if (!speakers.length) return toast('No speakers yet');
+  const base = live ? '/api/session' : '/api/sessions/' + encodeURIComponent(meeting.id);
+  openModal(`<h3>Identify speakers</h3>
+    <p class="modal-sub">Listen for one clear voice. Names apply to this meeting unless you save a voiceprint.</p>
+    <select id="voicePick" aria-label="Speaker">${speakers.map(s => `<option value="${esc(s.key)}">${esc(speakerLabel(s.name))} · ${ms(s.seconds)}</option>`).join('')}</select>
+    <div id="voicePanel"></div>
+    <div class="modal-foot"><button class="btn secondary" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>`);
+  const pick = $('#voicePick'), panel = $('#voicePanel'), save = $('#mOk');
+  if (selected) pick.value = selected;
+  $('#mCancel').onclick = closeModal;
+  function show(offset = 0) {
+    const label = pick.value, original = speakers.find(s => s.key === label);
+    const name = offset ? $('#voiceEdit').value : speakerLabel(original.name);
+    panel.innerHTML = `<div class="voice-sample">Finding clear speech…</div>
+      <label>Display name<input id="voiceEdit" type="text" maxlength="64" value="${esc(name)}"></label>
+      <label>Merge into<select id="voiceMerge"><option value="">Keep separate</option>
+      ${speakers.filter(s => s.key !== label).map(s => `<option value="${esc(s.key)}">${esc(speakerLabel(s.name))}</option>`).join('')}</select></label>
+      <div class="voice-permission"></div>`;
+    const sample = $('.voice-sample', panel), permission = $('.voice-permission', panel);
+    const input = $('#voiceEdit'), merge = $('#voiceMerge');
+    let clip;
+    merge.onchange = () => {
+      input.disabled = permission.hidden = !!merge.value;
+      save.textContent = merge.value ? 'Merge' : 'Save';
+    };
+    merge.onchange();
+    api('/api/voices/preview', { id: meeting.id, live, label, offset }).then(result => {
+      if (!sample.isConnected) return;
+      clip = result;
+      sample.innerHTML = `<audio controls preload="metadata" src="data:audio/wav;base64,${clip.audio}"></audio>
+        ${clip.multiple ? '<button class="btn secondary sm" id="voiceNext">Another sample</button>' : ''}
+        ${clip.suggestion ? `<button class="btn secondary sm" id="voiceHint">Possibly ${esc(clip.suggestion)} · Use name</button>` : ''}`;
+      if (clip.multiple) $('#voiceNext').onclick = () => show(offset + 1);
+      if (clip.suggestion) $('#voiceHint').onclick = () => { if (!merge.value) input.value = clip.suggestion; };
+      if (!clip.enabled) permission.textContent = 'For future recognition, enable Settings → Speakers → Identify enrolled speakers.';
+      else if (!clip.enough) permission.textContent = 'Voiceprints need at least 5 seconds of speech.';
+      else permission.innerHTML = '<label><input type="checkbox" id="voiceOptIn"> This person agreed to save or update their local voiceprint from this sample. Matched names may reach the configured AI.</label>';
+    }).catch(e => { sample.textContent = e.message; });
+    save.onclick = async () => {
+      const name = input.value.trim(), dst = merge.value;
+      const enroll = !dst && $('#voiceOptIn')?.checked;
+      if (!dst && !name) return toast('Enter a name', true);
+      if (enroll && name === speakerLabel(label) && /^(Speaker |Mic |Me$)/.test(name))
+        return toast('Enter the person’s name first', true);
+      if (dst && !confirm('Merge all turns into the selected speaker for this meeting?')) return;
+      save.disabled = pick.disabled = true;
+      try {
+        if (enroll) {
+          await api('/api/voices/enroll', { name, audio: clip.audio, consent: true });
+          permission.textContent = 'Voiceprint saved locally.';
+        }
+        if (dst || name !== speakerLabel(original.name)) {
+          const r = await api(base + '/speaker/' + (dst ? 'merge' : 'rename'),
+            dst ? { src: label, dst } : { label, name });
+          if (live) {
+            S.utts = r.state.utterances;
+            S.since = S.utts.length;
+            S.live = r.state;
+            renderLive();
+          } else loadNotes(meeting.id);
+        }
+        if (panel.isConnected) closeModal();
+        toast(enroll ? 'Local voice profile saved' : 'Speaker updated');
+      } catch (e) { toast(e.message, true); }
+      finally { save.disabled = pick.disabled = false; }
+    };
+  }
+  pick.onchange = () => show();
+  show();
+}
+
 
 // =====================================================================
 // Meetings (history list)
@@ -900,7 +893,6 @@ async function refreshSessions() {
     const list = await api('/api/sessions');
     S.sessions = list.sessions;
     renderRecent();
-    if (S.view === 'live') { renderHomeStats(); renderHomeRecent(); }
   } catch (e) { /* ignore */ }
 }
 
@@ -1092,9 +1084,9 @@ function speakersTabHtml(d) {
   const parts = (d.summary && d.summary.participants) || [];
   return `<section class="card section-card">
     <div class="sec-title">${ICON.users} Talk time <span class="count">${sp.length}</span><span class="spacer"></span>
-      <button class="btn secondary sm" id="btnHistSpk">${ICON.edit} Rename or merge</button></div>
+      <button class="btn secondary sm" id="btnHistSpk">${ICON.edit} Identify or merge</button></div>
     ${sp.length ? `<div class="talkbar" style="margin-bottom:14px">${sp.map((s) => `<i style="width:${s.percent}%;background:${esc(s.color)}"></i>`).join('')}</div>
-    <div class="speaker-list">${sp.map((s) => `<div class="speaker-row">${avatar(s.name, s.color)}
+    <div class="speaker-list">${sp.map((s) => `<div class="speaker-row">${speakerButton(s.name, s.name, s.color)}
       <div style="min-width:0"><div class="spk-name">${esc(speakerLabel(s.name))}</div><div class="spk-sub">${s.count} segment${s.count === 1 ? '' : 's'}</div></div>
       <div class="spk-stat"><b>${s.percent}%</b>${ms(s.seconds)}</div></div>`).join('')}</div>`
       : emptyState('users', 'No speakers', 'Speakers are identified once the meeting is transcribed.')}
@@ -1146,7 +1138,9 @@ function renderNotes() {
   else if (S.notesTab === 'slides') body = slidesHtml(d);
   else body = detailsTabHtml(d);
 
-  const job = d.job && d.job.running ? `<div class="callout info" style="margin:0">${ICON.refresh}<div><b>Processing…</b> ${esc(d.job.progress || '')}</div></div>` : '';
+  const pending = d.pending_notes;
+  const resume = pending ? `<div class="callout info">Notes incomplete · ${pending.completed} of ${pending.total} parts saved. Transcript retained. <button class="btn secondary sm" id="retryNotes">Resume notes</button></div>` : '';
+  const job = d.job && d.job.running ? `<div class="callout info" style="margin:0">${ICON.refresh}<div><b>Processing…</b> ${esc(d.job.progress || '')}</div></div>` : resume;
 
   $('#notesWrap').innerHTML = `
     <div class="md-head">
@@ -1219,15 +1213,19 @@ function renderNotes() {
     { label: 'Re-transcribe audio', icon: 'refresh', onClick: () => reprocess(d) },
     { sep: true },
     { label: 'Rename meeting', icon: 'edit', onClick: () => renameMeeting(d) },
-    { label: 'Rename or merge speakers', icon: 'users', onClick: () => openHistSpeakerModal(d) },
+    { label: 'Identify or merge speakers', icon: 'users', onClick: () => manageVoices(d, false) },
     { label: 'Open in folder', icon: 'folder', onClick: () => openFolder(d) },
     { sep: true },
     { label: 'Move to trash', icon: 'trash', danger: true, onClick: () => deleteMeeting(d) },
   ]);
+  if ($('#retryNotes')) $('#retryNotes').onclick = () => regenerate(d);
   const er = $('#emptyRegen'); if (er) er.onclick = () => regenerate(d);
   const csv = $('#btnCopyCsv'); if (csv) csv.onclick = () => notesAction('tasks', d);
   const sl = $('#btnExportSlides'); if (sl) sl.onclick = () => exportAs(d.id, 'slides');
-  const hs = $('#btnHistSpk'); if (hs) hs.onclick = () => openHistSpeakerModal(d);
+  $$('.speaker-list [data-voice]').filter(b => !b.closest('#speakerList')).forEach(b => {
+    b.onclick = () => manageVoices(d, false, b.dataset.voice);
+  });
+  const hs = $('#btnHistSpk'); if (hs) hs.onclick = () => manageVoices(d, false);
   const od = $('#btnOpenDir'); if (od) od.onclick = () => openFolder(d);
   const ns = $('#notesSearch');
   if (ns) ns.oninput = () => {
@@ -1472,34 +1470,7 @@ function openEditSummary() {
   };
 }
 
-function openHistSpeakerModal(d) {
-  const sp = d.speakers || [];
-  const rows = sp.map((s) => `
-    <div class="spk-edit-row" data-label="${esc(s.name)}">
-      ${avatar(s.name, s.color)}
-      <input type="text" value="${esc(speakerLabel(s.name))}" class="spk-name-input" />
-      <select class="spk-merge"><option value="">Merge into…</option>
-        ${sp.filter((x) => x.name !== s.name).map((x) => `<option value="${esc(x.name)}">${esc(speakerLabel(x.name))}</option>`).join('')}
-      </select>
-      <span class="muted sm mono">${ms(s.seconds)}</span>
-    </div>`).join('');
-  openModal(`<h3>Rename or merge speakers</h3>
-    <p class="modal-sub">Updates session.json, transcript.json and transcript.md for this meeting.</p>
-    ${rows || emptyState('users', 'No speakers in this meeting', '')}
-    <div class="modal-foot"><button class="btn secondary" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>`);
-  $('#mCancel').onclick = closeModal;
-  $('#mOk').onclick = async () => {
-    for (const row of $$('.spk-edit-row')) {
-      const label = row.dataset.label;
-      const name = $('.spk-name-input', row).value.trim();
-      const merge = $('.spk-merge', row).value;
-      if (merge) await api(`/api/sessions/${encodeURIComponent(d.id)}/speaker/merge`, { src: label, dst: merge }).catch((e) => toast(e.message, true));
-      else if (name && name !== label && name !== speakerLabel(label)) await api(`/api/sessions/${encodeURIComponent(d.id)}/speaker/rename`, { label, name }).catch((e) => toast(e.message, true));
-    }
-    closeModal(); toast('Speakers updated');
-    loadNotes(d.id);
-  };
-}
+
 
 // =====================================================================
 // Trash & import
@@ -1715,6 +1686,43 @@ function modelsHtml(ms) {
       <span class="badge ${it.exists ? 'ok' : (it.required ? 'warn' : '')}">${it.exists ? 'Installed' : 'Missing'}</span></div>`).join('')}</div>`;
 }
 
+function bindVoiceLibrary() {
+  const list = $('#voiceList');
+  function show({ profiles }) {
+    list.innerHTML = profiles.map(p => srow(esc(p.name), p.samples + ' sample(s)',
+      `<button type="button" class="btn secondary sm" data-profile="${esc(p.id)}">Delete</button>`)).join('');
+  }
+  api('/api/voices/list', {}).then(show).catch(e => toast(e.message, true));
+  list.onclick = async e => {
+    const id = e.target.dataset.profile;
+    if (!id || !confirm('Delete this voiceprint? Existing meeting text keeps its names.')) return;
+    try { show(await api('/api/voices/delete', { id })); }
+    catch (err) { toast(err.message, true); }
+  };
+  if (!$('#voiceEnroll')) return;
+  $('#voiceEnroll').onclick = async e => {
+    const name = $('#voiceName').value.trim();
+    const file = $('#voiceFile').files[0];
+    if (!name || !file || !$('#voiceConsent').checked || file.size > 8 * 1024 ** 2)
+      return toast('Enter a name, choose a WAV under 8 MB and confirm consent.', true);
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      const audio = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(',')[1]);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      show(await api('/api/voices/enroll', { name, audio, consent: true }));
+      $('#voiceConsent').checked = false;
+      $('#voiceName').value = $('#voiceFile').value = '';
+      toast('Local voice profile saved');
+    } catch (err) { toast(err.message, true); }
+    finally { button.disabled = false; }
+  };
+}
+
 function renderSettings() {
   stopSettingsProbe();
   const st = S.settings;
@@ -1742,6 +1750,7 @@ function renderSettings() {
       srow('Gateway URL', 'OpenAI-compatible endpoint.', '<input id="sBaseUrl" class="input" placeholder="https://gateway.example.com/v1"/>', { id: 'sGatewayRow', for: 'sBaseUrl' }) +
       srow('Model', 'The model ID from your provider.', '<input id="sModel" class="input" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. gpt-4.1-mini"/>', { for: 'sModel' }) +
       srow('API key', '<span id="sKeyTarget"></span>', '<input id="sApiKey" class="input" type="password" autocomplete="off"/>', { for: 'sApiKey' }) +
+      srow('Notes batch size', 'Transcript characters per request. Use smaller batches for short-context models.', `<input type="number" class="input" id="sNoteChars" min="512" max="24000" value="${esc(st.llm.note_chars || 3200)}"/>`) +
       srow('Network proxy', 'Only if your network requires one.', '<input id="sProxy" class="input" placeholder="http://host:3128"/>', { id: 'sProxyRow', for: 'sProxy' }) +
       srow('Connection', '', `<button class="btn secondary sm" id="btnTestLLM" type="button">${ICON.bolt} Test connection</button><span class="test-state" id="llmState" role="status"></span>`)) +
       panel('Meeting assistant', 'Control what the AI does during and after meetings.',
@@ -1799,6 +1808,8 @@ function renderSettings() {
           ${opt('qwen3-asr-0.6b', 'Qwen3-ASR 0.6B', rt)}${opt('sensevoice', 'SenseVoice', rt)}
           ${opt('whisper', 'Whisper — English & multilingual (downloads on first use)', rt)}${opt('paraformer', 'Paraformer — Chinese', rt)}</select>`, { for: 'sLiveBackend' }) +
         srow('Post-meeting engine', 'Re-transcribes the full recording for accuracy.', `<select id="sBackend" class="input">
+          ${opt('qwen3-asr-1.7b', 'Qwen3-ASR 1.7B · run setup_models.py --large first', st.asr.backend)}
+          ${opt('qwen3-asr-0.6b', 'Qwen3-ASR 0.6B', st.asr.backend)}
           ${opt('sensevoice', 'SenseVoice — recommended for Chinese & mixed speech', st.asr.backend)}
           ${opt('paraformer', 'Paraformer — Chinese only', st.asr.backend)}
           ${opt('whisper', 'Whisper large-v3-turbo — strongest for English, slower', st.asr.backend)}</select>`, { for: 'sBackend' }) +
@@ -1867,11 +1878,21 @@ function renderSettings() {
       srow('Remote speaker prefix', 'Remote speakers are named prefix A, prefix B, …', `<input id="sRemotePrefix" class="input" value="${esc(st.speakers.remote_prefix)}"/>`, { for: 'sRemotePrefix' }) +
       srow('Separation threshold', 'Higher values split voices into more speakers.', `<div class="range-row"><span>Loose</span>
         <input type="range" id="sSpkThr" min="0.3" max="0.8" step="0.05" value="${esc(st.realtime.speaker_threshold)}"/><span>Strict</span><b id="sSpkThrV">${esc(st.realtime.speaker_threshold)}</b></div>`, { for: 'sSpkThr' }) +
+      srow('Community-1', 'Optional offline separation. Requires pyannote.audio 4 and a local model.', sw('sCommunity', st.diarization.community)) +
       srow('Separate voices on the microphone', 'Turn on when several people share one microphone.', sw('sDiarMic', st.diarization.diarize_mic), { end: true, for: 'sDiarMic' })) +
+      panel('Local voice library', `${esc(st.diarization.embedding)} · ${st.diarization.vad ? 'Silero VAD' : 'Energy detection'}`,
+        srow('Identify enrolled speakers', 'Save to enable for new meetings. Matched names appear in transcripts and may reach configured AI services.', sw('sProfiles', st.diarization.recognize_profiles)) +
+        `<div id="voiceList"></div>` +
+        (st.diarization.recognize_profiles ? srow('Enroll or add a sample', 'Use 5–45 seconds of one person speaking, PCM 16-bit WAV. Only the voiceprint is stored locally.',
+          `<div style="display:grid;gap:10px;min-width:0"><input class="input" id="voiceName" placeholder="Unique display name" maxlength="64"/>
+          <input id="voiceFile" type="file" accept=".wav" style="max-width:100%"/>
+          <label><input type="checkbox" id="voiceConsent"/> This speaker consented to storage and cross-meeting recognition.</label>
+          <button class="btn secondary" type="button" id="voiceEnroll">Save voiceprint</button></div>`) : '')) +
       panel('Recording meeting apps', 'Remote audio is captured from the system output — no meeting-app integration is needed.',
         srow('Microsoft Teams', 'Pick the loopback of the output device Teams plays to.', '<span class="badge">System loopback</span>', { end: true }) +
         srow('Zoom · Tencent Meeting · Google Meet', 'Anything you can hear through your speakers can be recorded.', '<span class="badge">System loopback</span>', { end: true }) +
         srow('Bluetooth headsets', 'Some headset microphones must be enabled in your OS sound settings first.', '<span class="badge warn">Check manually</span>', { end: true }));
+    bindVoiceLibrary();
     $('#sSpkThr').oninput = (e) => { $('#sSpkThrV').textContent = e.target.value; };
   } else if (S.setTab === 'output') {
     main.innerHTML = panel('Live display', '',
@@ -1892,7 +1913,7 @@ function renderSettings() {
       srow('Recordings folder', '', `<span class="mono sm" style="overflow-wrap:anywhere">${esc(st.info.output_dir_abs)}</span>`, { top: true }) +
       srow('Stored meetings', 'Deleted meetings go to recordings/.trash.', `<span>${st.info.session_count} meetings · ${st.info.trash_count || 0} in trash</span>`)) +
       panel('About', '',
-        srow('Version', '', '<span>Carbon to Silicon · Meeting Copilot 1.2</span>') +
+        srow('Version', '', '<span>Meeting Copilot 1.2</span>') +
         srow('Live engine', '', `<span>${esc(ENGINE_LABEL[st.realtime.backend] || st.realtime.backend || st.asr.backend)}</span>`) +
         srow('Speaker separation', '', '<span>pyannote-segmentation-3.0 + 3D-Speaker ERES2Net</span>') +
         srow('Models on disk', '', `<span>${st.info.models_size_gb} GB</span>`) +
@@ -1918,7 +1939,7 @@ async function saveSettings(silent) {
   const chk = (id) => { const e = $('#' + id); return e ? e.checked : undefined; };
   if ($('#sModel')) {
     patch.llm = {
-      ...llmDraft(), custom_prompt: val('sCustom'),
+      ...llmDraft(), note_chars: Number(val('sNoteChars')), custom_prompt: val('sCustom'),
       live_insights: chk('sLiveIns'), auto_actions: chk('sAutoActions'),
       auto_issues: chk('sAutoIssues'), correct_terms: chk('sCorrect'),
     };
@@ -1936,7 +1957,7 @@ async function saveSettings(silent) {
   if ($('#sMicLabel')) {
     patch.speakers = { mic_label: val('sMicLabel'), remote_prefix: val('sRemotePrefix') };
     patch.realtime = Object.assign(patch.realtime || {}, { speaker_threshold: Number(val('sSpkThr')) });
-    patch.diarization = { diarize_mic: chk('sDiarMic') };
+    patch.diarization = { recognize_profiles: chk('sProfiles'), community: chk('sCommunity'), diarize_mic: chk('sDiarMic') };
   }
   if ($('#sFont')) {
     patch.ui = { subtitle: chk('sSubtitle'), font_size: Number(val('sFont')), auto_summary: chk('sAutoSum') };
@@ -2167,7 +2188,13 @@ async function init() {
     try { await api('/api/session/mark', { label: 'Highlight' }); toast('Moment highlighted'); pollState(); }
     catch (e) { toast(e.message, true); }
   };
-  $('#btnSpkManage').onclick = openSpeakerModal;
+  $('#btnSpkManage').onclick = () => manageVoices(S.live, true);
+  for (const root of [$('#speakerList'), $('#transcriptBody')]) {
+    root.addEventListener('click', e => {
+      const button = e.target.closest('[data-voice]');
+      if (button) manageVoices(S.live, true, button.dataset.voice);
+    });
+  }
   $('#btnSubtitle').onclick = () => {
     S.subtitle = S.subtitle === false;
     $('#btnSubtitle').classList.toggle('on', S.subtitle);

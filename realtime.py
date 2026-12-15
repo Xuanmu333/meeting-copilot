@@ -20,6 +20,7 @@ import queue
 import threading
 
 import numpy as np
+import voice_profiles as voices
 
 from common import build_prompt, get_logger, resolve_path, resample
 
@@ -56,7 +57,8 @@ class RealtimeTranscriber:
         self.dropped = 0
         self.engine = None
         self.extractor = None
-        self._speakers: dict[str, list[dict]] = {}
+        self._speakers = {}
+        self.vad = None
         self._buffers: dict[str, dict] = {}
         self._fh = None
         self._thread: threading.Thread | None = None
@@ -114,22 +116,11 @@ class RealtimeTranscriber:
             self.engine.set_prompt(self.prompt)
         LOG.info("实时识别引擎：%s", self.engine.name)
 
-        emb_path = resolve_path(self.cfg.get("diarization", {}).get("embedding_model", ""))
-        if os.path.exists(emb_path):
-            try:
-                import sherpa_onnx
-
-                conf = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                    model=emb_path,
-                    num_threads=int(self.cfg.get("diarization", {}).get("num_threads", 4)),
-                    provider="cpu",
-                )
-                self.extractor = sherpa_onnx.SpeakerEmbeddingExtractor(conf)
-                LOG.info("声纹模型就绪（在线区分说话人已启用）")
-            except Exception as e:
-                LOG.warning("声纹模型加载失败，远端只按单说话人处理：%s", e)
-        else:
-            LOG.warning("未找到声纹模型 %s，先运行 python setup_models.py", emb_path)
+        try:
+            self.extractor = voices.extractor(self.cfg)
+            self.vad = voices.detector()
+        except Exception as exc:
+            LOG.warning("Voice models unavailable: %s", exc)
 
     def _run(self):
         try:
@@ -186,7 +177,8 @@ class RealtimeTranscriber:
     def _emit_segment(self, track: str, st: dict):
         audio = np.concatenate(st["chunks"])
         a16 = resample(audio, st["sr"], 16000)
-        if len(a16) < 1600:      # 不足 0.1s
+        speech = voices.voiced(self.vad, a16)
+        if len(speech) < 1600:      # 不足 0.1s
             return
         try:
             segs = self.engine.transcribe(a16, chunk=False)
@@ -198,7 +190,7 @@ class RealtimeTranscriber:
         if not text or self._is_junk(text):
             return
 
-        speaker = self._speaker_for(track, a16)
+        speaker = self._speaker_for(track, speech)
         result = {
             "t": round(st["start"], 2),
             "end": round(st["start"] + st["dur"], 2),
@@ -209,56 +201,30 @@ class RealtimeTranscriber:
         if self._fh is not None:
             self._fh.write(json.dumps(result, ensure_ascii=False) + "\n")
             self._fh.flush()
-        self.ui_q.put({"type": "text", **result})
+        self.ui_q.put({"type": "text", "clip": speech[:192000].copy(), **result})
         LOG.info("[%s] %s", speaker, text)
 
     @staticmethod
     def _is_junk(text: str) -> bool:
-        if len(text) <= 1:
+        if not text:
             return True
         return len(text) < 40 and any(p in text for p in JUNK_PATTERNS)
 
     # ------------------------------------------------------------ 说话人
 
-    def _embedding(self, a16: np.ndarray):
-        if self.extractor is None or len(a16) < 8000:   # < 0.5s 声纹不可靠
-            return None
-        try:
-            stream = self.extractor.create_stream()
-            stream.accept_waveform(16000, a16)
-            stream.input_finished()
-            emb = np.asarray(self.extractor.compute(stream), dtype=np.float32)
-            n = float(np.linalg.norm(emb))
-            return emb / n if n > 0 else None
-        except Exception as e:
-            LOG.warning("声纹提取失败：%s", e)
-            return None
-
     def _speaker_for(self, track: str, a16: np.ndarray) -> str:
         if track == "mic" and not self.diarize_mic:
             return self.mic_label
-
-        emb = self._embedding(a16)
-        if emb is None:
-            return f"{self.remote_prefix}?"
-
-        pool = self._speakers.setdefault(track, [])
-        best, best_sim = None, -1.0
-        for sp in pool:
-            sim = float(np.dot(emb, sp["vec"]))
-            if sim > best_sim:
-                best, best_sim = sp, sim
-
-        if best is not None and best_sim >= self.speaker_threshold:
-            # 在线更新质心（按样本数加权平均后归一化）
-            vec = best["vec"] * best["n"] + emb
-            n = float(np.linalg.norm(vec))
-            if n > 0:
-                best["vec"] = vec / n
-            best["n"] += 1
-            return best["name"]
-
-        name = f"{self.remote_prefix}{chr(ord('A') + len(pool) % 26)}"
-        pool.append({"name": name, "vec": emb, "n": 1})
-        LOG.info("发现新说话人：%s（相似度最高 %.2f）", name, best_sim)
-        return name
+        prefix = "Mic " if track == "mic" else self.remote_prefix
+        try:
+            vec = voices.embedding(self.extractor, a16)
+            if len(a16) >= 32000:
+                name = voices.identify(self.cfg, vec)
+                if name:
+                    return name
+            pool = self._speakers.setdefault(track, voices.SpeakerPool())
+            index = pool.assign(vec, len(a16)/16000, self.speaker_threshold)
+            return voices.label(prefix, index) if index is not None else prefix + "?"
+        except Exception as exc:
+            LOG.warning("Speaker matching unavailable: %s", exc)
+            return prefix + "?"

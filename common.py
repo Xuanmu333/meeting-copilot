@@ -50,6 +50,10 @@ def load_config(path: str | None = None) -> dict:
     with open(cfg_path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
+    from voice_profiles import V2
+    dia = cfg.setdefault("diarization", {})
+    if dia.get("embedding_model") == "models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx" and os.path.isfile(resolve_path(V2)):
+        dia["embedding_model"] = V2
     llm = cfg.setdefault("llm", {})
     apply_environment(llm)
     return cfg
@@ -92,6 +96,11 @@ QWEN_ASR_FILES = ("model.safetensors", "config.json", "preprocessor_config.json"
                   "generation_config.json", "chat_template.json")
 
 
+QWEN_LARGE_DIR = "models/Qwen3-ASR-1.7B"
+QWEN_LARGE_FILES = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
+                    "model.safetensors.index.json", *QWEN_ASR_FILES[1:])
+
+
 def realtime_backend(cfg: dict) -> str:
     return (cfg.get("realtime", {}).get("backend") or cfg.get("asr", {}).get("backend") or "sensevoice").lower()
 
@@ -115,11 +124,17 @@ def check_models_status(cfg: dict) -> dict:
             "required": required,
         })
 
-    add("diar_seg", "Speaker segmentation (pyannote)", dia.get("segmentation_model", ""), required=True)
+    if dia.get("community"):
+        add("community", "Community-1", "models/community-1/config.yaml")
+    else:
+        add("diar_seg", "Speaker segmentation (pyannote)", dia.get("segmentation_model", ""), required=True)
     add("diar_emb", "Speaker embedding (ERES2Net)", dia.get("embedding_model", ""), required=True)
 
     live = realtime_backend(cfg) if cfg.get("realtime", {}).get("enabled", True) else None
     engines = {backend, live}
+    if "qwen3-asr-1.7b" in engines:
+        for name in QWEN_LARGE_FILES:
+            add("qwen_large_" + name, "Qwen3-ASR-1.7B " + name, QWEN_LARGE_DIR + "/" + name)
     if "qwen3-asr-0.6b" in engines:
         items.append({"key": "asr_qwen", "label": "Qwen3-ASR-0.6B", "path": QWEN_ASR_DIR,
                       "exists": all(os.path.isfile(os.path.join(resolve_path(QWEN_ASR_DIR), f))
@@ -332,6 +347,7 @@ class LLMClient:
         self.timeout = float(c.get("timeout_seconds", 180))
         self.temperature = float(c.get("temperature", 0.2))
         self.max_input_chars = int(c.get("max_input_chars", 24000))
+        self.note_chars = int(c.get("note_chars", 3200))
         self.enabled = llm_ready(c)
         if local_ollama(self.base_url):
             self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -388,9 +404,8 @@ class LLMClient:
                     return text
                 msg = body["choices"][0]["message"]
                 text = (msg.get("content") or "").strip()
-                if not text:
-                    # 部分模型把内容放在 reasoning_content
-                    text = (msg.get("reasoning_content") or "").strip()
+                if body["choices"][0].get("finish_reason") == "length":
+                    raise ValueError("Model output truncated by token limit")
                 if text:
                     return text
                 last_err = RuntimeError("The model returned an empty response")
@@ -401,6 +416,8 @@ class LLMClient:
                 except Exception:
                     pass
                 last_err = RuntimeError(f"HTTP {e.code}: {detail}")
+                if e.code in (400, 401, 403, 413, 422):
+                    break
             except Exception as e:
                 last_err = e
             if attempt < retries - 1:

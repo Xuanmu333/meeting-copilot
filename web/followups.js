@@ -54,7 +54,6 @@ async function refreshFollowups() {
         '<button class="btn primary sm" id="emptyAddFu" type="button">New action item</button>'));
     const ea = $('#emptyAddFu'); if (ea) ea.onclick = () => followupForm(null);
     if (S.live) showRelatedFollowups(S.live, (S.live.review && S.live.review.topic) || '');
-    if (S.view === 'live') { renderHomeFollowups(); renderHomeStats(); }
   } catch (e) {
     if (S.view === 'followups') $('#followupList').innerHTML = emptyState('warn', 'Couldn’t load action items', e.message);
   }

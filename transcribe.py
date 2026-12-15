@@ -18,6 +18,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+from pathlib import Path
+import wave
+from meeting_wiki import atomic
 import json
 import os
 import re
@@ -25,15 +29,61 @@ import sys
 import time
 
 import numpy as np
+import voice_profiles as voices
 
 from common import (LLMClient, build_prompt, fmt_ts, get_logger, hotword_list,
-                    load_config, read_wav_float, resolve_path, resample, write_wav_float)
+                    load_config, resolve_path, resample, write_wav_float)
 from asr_engine import create_engine
 
 LOG = get_logger("transcribe")
 
 
 # ------------------------------------------------------------------ 识别
+
+def read_track(path):
+    # Resample in small windows instead of loading hours of full-rate PCM twice.
+    with wave.open(path, "rb") as source:
+        if source.getsampwidth() != 2:
+            raise ValueError("Only 16-bit WAV audio is supported")
+        rate = source.getframerate()
+        channels = source.getnchannels()
+        samples = np.empty((source.getnframes()*16000 + rate-1)//rate, np.float32)
+        offset = 0
+        while raw := source.readframes(rate*30):
+            block = np.frombuffer(raw, np.int16).astype(np.float32) / 32768
+            if channels > 1:
+                block = block.reshape(-1, channels).mean(axis=1)
+            data = resample(block, rate, 16000)
+            samples[offset:offset+len(data)] = data
+            offset += len(data)
+        if offset != len(samples):
+            raise ValueError("Incomplete WAV file")
+        return samples
+
+
+def transcribe_windows(engine, audio, cache, say):
+    size = 300 * 16000
+    segments = []
+    for pos in range(0, len(audio), size):
+        chunk = audio[pos:pos+size]
+        path = cache / f"{pos}.json"
+        if len(audio) > size:
+            say(f"Transcribing minutes {pos//960000}–{(pos+len(chunk)+959999)//960000}…")
+        if path.is_file():
+            rows = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            rows = run_asr(engine, chunk)
+            if len(audio) > size and rows:
+                atomic(path, json.dumps(rows, ensure_ascii=False))
+        for row in rows:
+            for field in ("start", "end"):
+                row[field] += pos/16000
+            for word in row.get("words") or []:
+                word["s"] += pos/16000
+                word["e"] += pos/16000
+            segments.append(row)
+    return segments
+
 
 def run_asr(engine, audio16: np.ndarray) -> list[dict]:
     t0 = time.time()
@@ -48,6 +98,16 @@ def diarize(audio16: np.ndarray, cfg: dict, num_speakers: int) -> list[tuple[flo
     import sherpa_onnx
 
     d = cfg.get("diarization", {})
+    if d.get("community"):
+        import torch
+        from pyannote.audio import Pipeline
+        pipeline = Pipeline.from_pretrained(resolve_path("models/community-1"))
+        options = {"num_speakers": num_speakers} if num_speakers > 0 else {}
+        output = pipeline({"waveform": torch.from_numpy(audio16.copy()).unsqueeze(0),
+                           "sample_rate": 16000}, **options)
+        labels = {}
+        return [(turn.start, turn.end, labels.setdefault(name, len(labels)))
+                for turn, _, name in output.exclusive_speaker_diarization.itertracks(yield_label=True)]
     seg_model = resolve_path(d["segmentation_model"])
     emb_model = resolve_path(d["embedding_model"])
     if not (os.path.exists(seg_model) and os.path.exists(emb_model)):
@@ -356,18 +416,23 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
     if hasattr(engine, "set_prompt"):
         engine.set_prompt(prompt)
     all_utts: list[dict] = []
+    caches = []
     loaded: dict[str, tuple[np.ndarray, int]] = {}
 
     for name, path in tracks.items():
         if not os.path.exists(path):
             LOG.warning("音轨不存在，跳过：%s", path)
             continue
-        audio, sr = read_wav_float(path)
-        loaded[name] = (audio, sr)
-        a16 = resample(audio, sr, 16000)
-        say(f"Transcribing {name} track ({len(audio) / sr / 60:.1f} min)…")
-
-        segs = run_asr(engine, a16)
+        a16 = read_track(path)
+        if mix or cfg.get("asr", {}).get("cloud_refine"):
+            loaded[name] = (a16, 16000)
+        say(f"Transcribing {name} track ({len(a16) / 960000:.1f} min)…")
+        source = [path, os.stat(path).st_mtime_ns, len(a16), str(engine.name), model_override,
+                  cfg.get("asr"), hotwords, prompt]
+        key = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+        cache = Path(session_dir) / ".asr-parts" / key
+        caches.append(cache)
+        segs = transcribe_windows(engine, a16, cache, say)
         if not segs:
             LOG.warning("音轨 %s 没有识别出内容", name)
             continue
@@ -381,7 +446,12 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
             order: dict[int, str] = {}
             for _s, _e, spk in sorted(diar, key=lambda x: x[0]):
                 if spk not in order:
-                    order[spk] = f"{remote_prefix}{chr(ord('A') + len(order) % 26)}"
+                    order[spk] = voices.label("Mic " if name == "mic" else remote_prefix, len(order))
+            if diar and (len(order) > 1 or cfg["diarization"].get("recognize_profiles")):
+                try:
+                    voices.reconcile(cfg, a16, diar, order, allow_merge=num_speakers <= 0)
+                except Exception as exc:
+                    LOG.warning("Using original speaker clusters: %s", exc)
             label_map = order
             default_label = f"{remote_prefix}?" if diar else (remote_prefix.strip() or remote_prefix)
 
@@ -413,10 +483,12 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
 
     say("Writing transcript…")
     transcript_path = os.path.join(session_dir, "transcript.md")
-    with open(os.path.join(session_dir, "transcript.json"), "w", encoding="utf-8") as f:
-        json.dump({"meta": meta, "hotwords": hotwords, "utterances": all_utts},
-                  f, ensure_ascii=False, indent=2)
+    atomic(Path(session_dir) / "transcript.json", json.dumps(
+        {"meta": meta, "hotwords": hotwords, "utterances": all_utts}, ensure_ascii=False, indent=2))
     write_transcript_md(transcript_path, all_utts, meta)
+    import shutil
+    for cache in caches:
+        shutil.rmtree(cache, ignore_errors=True)
 
     if mix and "sys" in loaded and "mic" in loaded:
         say("Creating preview mix…")
@@ -432,9 +504,11 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         else:
             say("Generating meeting notes (AI model, usually 10–60 s)…")
             try:
-                summary_text = summarize(client, all_utts)
-                with open(summary_path, "w", encoding="utf-8") as f:
-                    f.write(f"# 会议纪要\n\n> 生成时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n\n{summary_text}\n")
+                from insights import structured_summary, struct_to_markdown
+                from meeting_notes import save_notes
+                notes = structured_summary(client, all_utts, directory=session_dir, progress=say)
+                save_notes(session_dir, notes, meta)
+                summary_text = struct_to_markdown(notes, meta)
             except Exception as e:
                 summary_error = f"Couldn't generate notes: {e}"
                 LOG.error("%s", summary_error)

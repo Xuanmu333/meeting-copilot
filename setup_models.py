@@ -19,7 +19,8 @@ import tarfile
 import tempfile
 import urllib.request
 
-from common import BASE_DIR, QWEN_ASR_DIR, QWEN_ASR_FILES, load_config, realtime_backend, resolve_path
+from voice_profiles import V2, SILERO
+from common import QWEN_LARGE_DIR, QWEN_LARGE_FILES, BASE_DIR, QWEN_ASR_DIR, QWEN_ASR_FILES, load_config, realtime_backend, resolve_path
 
 RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
 SEG_URL = f"{RELEASE}/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
@@ -114,7 +115,8 @@ def ensure_speakers(cfg: dict, proxy: str | None, check_only: bool) -> bool:
     ok = _report(ok, "说话人分割模型", seg)
 
     if not os.path.isfile(emb) and not check_only:
-        _download(EMB_URL, emb, proxy)
+        url = EMB_URL.rsplit("/", 1)[0] + "/" + os.path.basename(V2) if emb == resolve_path(V2) else EMB_URL
+        _download(url, emb, proxy)
     ok = _report(ok, "声纹模型", emb)
     return ok
 
@@ -180,6 +182,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true", help="只检查不下载")
     ap.add_argument("--all", action="store_true", help="把所有引擎的模型都准备好")
+    ap.add_argument("--large", action="store_true", help="Install Qwen3-ASR-1.7B for offline notes")
     args = ap.parse_args()
 
     cfg = load_config()
@@ -192,7 +195,18 @@ def main() -> int:
     print(f"实时转写引擎 = {realtime_backend(cfg)}")
     print(f"代理     = {'已配置' if proxy else '未配置'}")
 
+    for name, url in [(V2, EMB_URL.rsplit("/", 1)[0] + "/" + os.path.basename(V2)),
+                      (SILERO, "https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/src/silero_vad/data/silero_vad.onnx")]:
+        if not args.check and not os.path.isfile(resolve_path(name)):
+            _download(url, resolve_path(name), proxy)
     ok = ensure_speakers(cfg, proxy, args.check)
+    if args.large or args.all or backend == "qwen3-asr-1.7b":
+        revision = "7278e1e70fe206f11671096ffdd38061171dd6e5"
+        for name in QWEN_LARGE_FILES:
+            path = os.path.join(resolve_path(QWEN_LARGE_DIR), name)
+            if not args.check and not os.path.isfile(path):
+                _download(f"https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/{revision}/{name}", path, proxy)
+            ok = _report(ok, name, path)
     engines = {backend}
     if cfg.get("realtime", {}).get("enabled", True):
         engines.add(realtime_backend(cfg))

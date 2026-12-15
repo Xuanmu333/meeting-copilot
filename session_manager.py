@@ -83,6 +83,8 @@ class LiveSession:
 
         self.utterances: list[dict] = []
         self.speakers: dict[str, dict] = {}      # label -> {name, color, role, seconds}
+        self.clips = {}
+        self.merged = {}
         self.name_map: dict[str, str] = {}       # label -> 显示名（改名/合并后）
         self.markers: list[dict] = []
         self.insights = {"points": [], "actions": [], "issues": []}
@@ -258,6 +260,13 @@ class LiveSession:
         label = item.get("speaker") or "?"
         dur = max(0.0, float(item.get("end", 0)) - float(item.get("t", 0)))
         with self._lock:
+            label = self.merged.get(label, label)
+            # Enrollment during recording can switch the next turn from a cluster to its name.
+            if label not in self.speakers:
+                label = next((key for key, sp in self.speakers.items() if sp["name"] == label), label)
+            if item.get("clip") is not None and not label.endswith("?"):
+                from voice_profiles import keep_clip
+                keep_clip(self.clips.setdefault(label, []), item["clip"])
             sp = self.speakers.get(label)
             if sp is None:
                 sp = self.speakers[label] = {
@@ -314,6 +323,9 @@ class LiveSession:
             return
         with self._lock:
             self.name_map[label] = name
+            for alias, target in self.merged.items():
+                if target == label:
+                    self.name_map[alias] = name
             if label in self.speakers:
                 self.speakers[label]["name"] = name
         self._save_sidecar()
@@ -328,7 +340,13 @@ class LiveSession:
                 if u["speaker"] == src:
                     u["speaker"] = dst
             del self.speakers[src]
-            self.name_map.pop(src, None)
+            self.merged[src] = dst
+            for alias, target in self.merged.items():
+                if target == src or alias == src:
+                    self.merged[alias] = dst
+                    self.name_map[alias] = d["name"]
+            combined = self.clips.pop(src, []) + self.clips.get(dst, [])
+            self.clips[dst] = sorted(combined, key=lambda pair: -pair[0])[:6]
         self._save_sidecar()
 
     def elapsed(self) -> float:
@@ -388,7 +406,7 @@ class LiveSession:
         try:
             from transcribe import process_session
             from common import LLMClient
-            from insights import structured_summary, struct_to_markdown
+            from insights import structured_summary
 
             extra_hotwords = []
             try:
@@ -416,21 +434,19 @@ class LiveSession:
             elif client.enabled:
                 say("Generating meeting notes…")
                 struct = structured_summary(
-                    client, utts,
+                    client, utts, directory=self.session_dir,
                     detail=llm_cfg.get("detail", "standard"),
                     language=llm_cfg.get("output_language", "auto"),
                     custom_prompt=llm_cfg.get("custom_prompt", ""),
                     auto_actions=bool(llm_cfg.get("auto_actions", True)),
                     auto_issues=bool(llm_cfg.get("auto_issues", True)),
                     progress=say)
+                from meeting_notes import save_notes
+                save_notes(self.session_dir, struct, {
+                    "title": self.title, "duration": self.elapsed(),
+                    "started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.started_at)),
+                })
                 followups.from_summary(self.session_dir, struct)
-                with open(os.path.join(self.session_dir, "summary.json"), "w", encoding="utf-8") as f:
-                    json.dump(struct, f, ensure_ascii=False, indent=2)
-                with open(os.path.join(self.session_dir, "summary.md"), "w", encoding="utf-8") as f:
-                    f.write(struct_to_markdown(struct, {"title": self.title,
-                                                        "started_at": time.strftime("%Y-%m-%d %H:%M:%S",
-                                                                                    time.localtime(self.started_at)),
-                                                        "duration": self.elapsed()}))
             else:
                 self.post["error"] = "No AI model configured, so only the transcript was created (Settings → AI model)."
             self.post["done"] = True

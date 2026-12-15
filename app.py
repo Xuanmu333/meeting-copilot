@@ -26,7 +26,7 @@ from common import BASE_DIR, get_logger
 LOG = get_logger("app")
 
 # 页面 <title>，也是 Edge 应用窗口的标题
-APP_TITLE = "Carbon to Silicon · Meeting Copilot"
+APP_TITLE = "Meeting Copilot"
 
 
 def find_app_window(title: str = APP_TITLE) -> int:

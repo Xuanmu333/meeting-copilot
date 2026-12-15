@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import followups
+import voice_profiles as voices
 import json
 import mimetypes
 import os
@@ -25,6 +26,7 @@ from common import (BASE_DIR, LLMClient, llm_ready, check_models_status, ensure_
                     ensure_config_file, fmt_ts, get_logger, load_config,
                     open_path_in_os, resolve_path, safe_join)
 from common import realtime_backend
+from meeting_notes import save_notes
 from llm_providers import apply_environment, public_catalog, select_connection
 from meeting_wiki import MeetingWiki
 from session_manager import LiveSession, initials_of, level_pct
@@ -70,6 +72,11 @@ class App:
                 raw.setdefault(section, {})[key] = value
 
         llm = patch.get("llm") or {}
+        if "note_chars" in llm:
+            limit = int(llm["note_chars"])
+            if not 512 <= limit <= 24000:
+                raise ValueError("Choose 512–24000 transcript characters per notes request.")
+            put("llm", "note_chars", limit)
         if {"provider", "model", "base_url", "proxy", "api_key"}.intersection(llm):
             select_connection(raw.setdefault("llm", {}), llm)
         for k in ("detail", "output_language", "custom_prompt", "temperature"):
@@ -104,6 +111,18 @@ class App:
                 put("audio", k, audio[k])
 
         dia = patch.get("diarization") or {}
+        for flag in ("recognize_profiles", "community"):
+            if flag in dia:
+                if type(dia[flag]) is not bool:
+                    raise ValueError("Invalid speaker option.")
+                if flag == "community" and dia[flag]:
+                    if not os.path.isfile(resolve_path("models/community-1/config.yaml")):
+                        raise ValueError("Install Community-1 under models/community-1 before enabling it.")
+                    try:
+                        import pyannote.audio
+                    except ImportError:
+                        raise ValueError("Install pyannote.audio 4 first.") from None
+                put("diarization", flag, dia[flag])
         for k in ("threshold", "diarize_mic", "num_speakers"):
             if k in dia and dia[k] is not None:
                 put("diarization", k, dia[k])
@@ -347,7 +366,9 @@ def session_detail(sid: str) -> dict:
         "attachments": _attachments_of(d, sid),
         "markers": sj.get("markers", []),
         "speaker_names": names,
-        "job": APP.jobs.get(sid),
+        "job": (APP.session.post if APP.session and APP.session.session_id == sid
+                and APP.session.post.get("running") else APP.jobs.get(sid)),
+        "pending_notes": _read_json(os.path.join(d, "notes-pending.json")),
     })
     return m
 
@@ -383,8 +404,16 @@ def import_audio_session(title: str, filename: str, raw: bytes, auto_process: bo
     sid = f"{stamp}_{safe}" if safe else f"{stamp}_import"
     root = APP.out_root()
     os.makedirs(root, exist_ok=True)
-    d = safe_join(root, sid)
-    os.makedirs(d, exist_ok=True)
+    base_id = sid
+    suffix = 1
+    while True:
+        d = safe_join(root, sid)
+        try:
+            os.mkdir(d)
+            break
+        except FileExistsError:
+            suffix += 1
+            sid = f"{base_id}_{suffix}"
 
     raw_path = os.path.join(d, "sys" + ext)
     with open(raw_path, "wb") as f:
@@ -449,7 +478,12 @@ def import_audio_session(title: str, filename: str, raw: bytes, auto_process: bo
 # ------------------------------------------------------------------ 后台任务
 
 def start_job(sid: str, fn):
-    APP.jobs[sid] = {"running": True, "progress": "Preparing…", "done": False, "error": None}
+    with APP.lock:
+        if APP.session and APP.session.session_id == sid and APP.session.post.get("running"):
+            raise ValueError("Automatic processing is still running.")
+        if APP.jobs.get(sid, {}).get("running"):
+            raise ValueError("This meeting is already processing.")
+        APP.jobs[sid] = {"running": True, "progress": "Preparing…", "done": False, "error": None}
 
     def run():
         try:
@@ -470,7 +504,7 @@ def reprocess(sid: str, do_summary: bool = True, do_correct: bool = True):
 
     def work(say):
         from transcribe import process_session
-        from insights import structured_summary, struct_to_markdown
+        from insights import structured_summary
         cfg = APP.cfg
         res = process_session(cfg, d, do_summary=False, do_correct=do_correct, progress=say)
         APP.jobs[sid]["warning"] = res.get("refine_warning", "")
@@ -492,7 +526,7 @@ def reprocess(sid: str, do_summary: bool = True, do_correct: bool = True):
                 raise RuntimeError("No AI model configured (Settings → AI model).")
             llm = cfg.get("llm", {})
             struct = structured_summary(
-                client, utts,
+                client, utts, directory=d,
                 detail=llm.get("detail", "standard"),
                 language=llm.get("output_language", "auto"),
                 custom_prompt=llm.get("custom_prompt", ""),
@@ -500,11 +534,8 @@ def reprocess(sid: str, do_summary: bool = True, do_correct: bool = True):
                 auto_issues=bool(llm.get("auto_issues", True)),
                 progress=say,
             )
+            save_notes(d, struct, meta)
             followups.from_summary(d, struct)
-            with open(os.path.join(d, "summary.json"), "w", encoding="utf-8") as f:
-                json.dump(struct, f, ensure_ascii=False, indent=2)
-            with open(os.path.join(d, "summary.md"), "w", encoding="utf-8") as f:
-                f.write(struct_to_markdown(struct, meta))
 
     start_job(sid, work)
 
@@ -516,7 +547,7 @@ def regenerate_summary(sid: str):
         raise RuntimeError("This meeting has no transcript yet. Transcribe it first.")
 
     def work(say):
-        from insights import structured_summary, struct_to_markdown
+        from insights import structured_summary
         cfg = APP.cfg
         client = LLMClient(cfg)
         if not client.enabled:
@@ -528,7 +559,7 @@ def regenerate_summary(sid: str):
             for u in utts:
                 u["speaker"] = names.get(u["speaker"], u["speaker"])
         struct = structured_summary(
-            client, utts,
+            client, utts, directory=d,
             detail=llm.get("detail", "standard"),
             language=llm.get("output_language", "auto"),
             custom_prompt=llm.get("custom_prompt", ""),
@@ -536,13 +567,10 @@ def regenerate_summary(sid: str):
             auto_issues=bool(llm.get("auto_issues", True)),
             progress=say,
         )
-        followups.from_summary(d, struct)
-        with open(os.path.join(d, "summary.json"), "w", encoding="utf-8") as f:
-            json.dump(struct, f, ensure_ascii=False, indent=2)
         meta = {"title": sj.get("title") or sid, "started_at": sj.get("started_at", ""),
                 "duration": max((u["end"] for u in utts), default=0)}
-        with open(os.path.join(d, "summary.md"), "w", encoding="utf-8") as f:
-            f.write(struct_to_markdown(struct, meta))
+        save_notes(d, struct, meta)
+        followups.from_summary(d, struct)
 
     start_job(sid, work)
 
@@ -624,6 +652,43 @@ class Handler(BaseHTTPRequestHandler):
             ensure_com()
             u = urllib.parse.urlparse(self.path)
             path = urllib.parse.unquote(u.path)
+            if path.startswith("/api/voices/"):
+                host = self.headers.get("Host", "")
+                if host not in (f"localhost:{self.server.server_port}", f"127.0.0.1:{self.server.server_port}") or self.headers.get("Origin") != "http://" + host:
+                    return self._err("Local requests only.", 403)
+                if self.headers.get_content_type() != "application/json" or int(self.headers.get("Content-Length", 0)) > 12*1024**2:
+                    return self._err("Use a WAV sample under 8 MB.", 413)
+                payload = self._body()
+                if path == "/api/voices/preview":
+                    sid, label = payload["id"], payload["label"]
+                    if not label or label.endswith("?"):
+                        return self._err("Unassigned speech may contain multiple speakers.")
+                    if payload.get("live"):
+                        session = APP.session
+                        if not session or session.session_id != sid:
+                            return self._err("This meeting has ended. Open it in Meetings.")
+                        with session._lock:
+                            clips = list(session.clips.get(label, []))
+                    else:
+                        directory = _session_dir(sid)
+                        turns = _utterances_of(directory)
+                        names = _read_json(os.path.join(directory, "session.json"), {}).get("speaker_names", {})
+                        for turn in turns:
+                            turn["speaker"] = names.get(turn["speaker"], turn["speaker"])
+                        clips = voices.recorded_clips(directory, turns, label)
+                    raw, enabled, suggestion = voices.preview(APP.cfg, clips, int(payload.get("offset", 0)))
+                    return self._json({"audio": base64.b64encode(raw).decode(), "enabled": enabled,
+                                       "suggestion": suggestion, "multiple": len(clips) > 1,
+                                       "enough": len(raw) >= 160000 + 44})
+                if path == "/api/voices/enroll":
+                    if payload.get("consent") is not True or not APP.cfg["diarization"].get("recognize_profiles"):
+                        return self._err("Enable identification and confirm permission first.", 403)
+                    voices.enroll(APP.cfg, payload.get("name", ""), base64.b64decode(payload.get("audio", ""), validate=True))
+                elif path == "/api/voices/delete":
+                    voices.remove(payload.get("id"))
+                elif path != "/api/voices/list":
+                    return self._err("Not found", 404)
+                return self._json({"profiles": voices.profiles()})
             if path == "/api/wiki/materials/upload":
                 filename = urllib.parse.parse_qs(u.query).get("filename", [""])[0]
                 if not filename.lower().endswith((".md", ".markdown", ".txt")) or any(c in filename for c in ("/", "\\", "\x00", "\r", "\n")):
@@ -890,7 +955,7 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
         return {
-            "llm": {"provider": llm.get("provider", "custom"), "providers": public_catalog(llm),
+            "llm": {"note_chars": llm.get("note_chars", 3200), "provider": llm.get("provider", "custom"), "providers": public_catalog(llm),
                     "base_url": llm.get("base_url", ""), "api_key_masked": masked,
                     "has_key": bool(key), "enabled": llm_ready(llm), "model": llm.get("model", ""),
                     "proxy": "" if "@" in (llm.get("proxy") or "") else llm.get("proxy", ""), "detail": llm.get("detail", "standard"),
@@ -908,7 +973,11 @@ class Handler(BaseHTTPRequestHandler):
                     "cpu_threads": cfg.get("asr", {}).get("cpu_threads", 12)},
             "audio": {"output_dir": cfg.get("audio", {}).get("output_dir", "recordings"),
                       "sample_rate": cfg.get("audio", {}).get("sample_rate", 48000)},
-            "diarization": {"threshold": cfg.get("diarization", {}).get("threshold", 0.5),
+            "diarization": {"recognize_profiles": cfg["diarization"].get("recognize_profiles", False),
+                            "community": cfg["diarization"].get("community", False),
+                            "embedding": os.path.basename(cfg["diarization"].get("embedding_model", "")),
+                            "vad": os.path.isfile(resolve_path(voices.SILERO)),
+                            "threshold": cfg.get("diarization", {}).get("threshold", 0.5),
                             "diarize_mic": bool(cfg.get("diarization", {}).get("diarize_mic", False)),
                             "num_speakers": cfg.get("diarization", {}).get("num_speakers", -1)},
             "realtime": {"backend": realtime_backend(cfg), "enabled": bool(cfg.get("realtime", {}).get("enabled", True)),

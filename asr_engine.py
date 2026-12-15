@@ -21,7 +21,7 @@ import os
 
 import numpy as np
 
-from common import QWEN_ASR_DIR, get_logger, realtime_backend, resolve_path
+from common import QWEN_LARGE_DIR, QWEN_ASR_DIR, get_logger, realtime_backend, resolve_path
 
 LOG = get_logger("asr")
 
@@ -101,13 +101,14 @@ class BaseEngine:
 class QwenRealtimeEngine(BaseEngine):
     name = "Qwen3-ASR-0.6B"
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, large=False):
         import torch
         from qwen_asr import Qwen3ASRModel
 
-        folder = resolve_path(QWEN_ASR_DIR)
-        if not os.path.isfile(os.path.join(folder, "model.safetensors")):
-            raise FileNotFoundError("Qwen realtime model is missing. Run: python setup_models.py")
+        self.name = "Qwen3-ASR-1.7B" if large else "Qwen3-ASR-0.6B"
+        folder = resolve_path(QWEN_LARGE_DIR if large else QWEN_ASR_DIR)
+        if not os.path.isfile(os.path.join(folder, "model.safetensors.index.json" if large else "model.safetensors")):
+            raise FileNotFoundError("Qwen model is missing. Run: python setup_models.py (add --large for 1.7B)")
         device = "cpu"
         if torch.cuda.is_available():
             device = "cuda"
@@ -127,6 +128,14 @@ class QwenRealtimeEngine(BaseEngine):
         audio = np.ascontiguousarray(audio16, dtype=np.float32)
         if not audio.size:
             return []
+        if chunk:
+            out = []
+            for offset, piece in chunk_by_energy(audio16):
+                for row in self.transcribe(piece, chunk=False):
+                    row["start"] += offset
+                    row["end"] += offset
+                    out.append(row)
+            return out
         result = self.model.transcribe(audio=(audio, SR), language=self.language, context=self.context)
         text = result[0].text.strip() if result else ""
         return [{"start": 0.0, "end": len(audio) / SR, "text": text, "words": []}] if text else []
@@ -303,8 +312,8 @@ class WhisperEngine(BaseEngine):
 def create_engine(cfg: dict, backend: str | None = None,
                   model_override: str | None = None, realtime: bool = False) -> BaseEngine:
     backend = (backend or (realtime_backend(cfg) if realtime else cfg.get("asr", {}).get("backend", "sensevoice"))).lower()
-    if realtime and backend == "qwen3-asr-0.6b":
-        return QwenRealtimeEngine(cfg)
+    if backend in ("qwen3-asr-0.6b", "qwen3-asr-1.7b"):
+        return QwenRealtimeEngine(cfg, large=backend == "qwen3-asr-1.7b")
     if backend in ("sensevoice", "sense_voice", "sv"):
         return SenseVoiceEngine(cfg, realtime=realtime)
     if backend in ("paraformer", "pf"):

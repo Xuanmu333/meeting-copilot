@@ -223,7 +223,7 @@ def markdown_to_struct(md: str) -> dict:
 def structured_summary(client: LLMClient, utts: list[dict], *, detail: str = "standard",
                        language: str = "auto", custom_prompt: str = "",
                        auto_actions: bool = True, auto_issues: bool = True,
-                       progress=None) -> dict:
+                       progress=None, directory=None) -> dict:
     """返回结构化纪要 dict；失败抛异常。"""
     if not client.enabled:
         raise RuntimeError("No AI model configured (Settings → AI model).")
@@ -245,65 +245,8 @@ def structured_summary(client: LLMClient, utts: list[dict], *, detail: str = "st
         lang=LANG_HINT.get(language, LANG_HINT["auto"]),
         custom="\n".join(extra_lines),
     )
-    text = transcript_text(utts)
-
-    if len(text) <= client.max_input_chars:
-        say("Generating meeting notes…")
-        raw = client.chat([{"role": "system", "content": prompt},
-                           {"role": "user", "content": text}], max_tokens=4000)
-    else:
-        # 太长：先分段摘要，再合并成结构化纪要
-        say("Long transcript: summarizing in parts, then merging…")
-        from transcribe import _chunks
-        parts = _chunks(utts, client.max_input_chars,
-                        lambda u: f"[{fmt_ts(u.get('start', u.get('t', 0)))}] {u.get('speaker', '?')}：{u.get('text', '')}")
-        partials = []
-        for i, part in enumerate(parts, 1):
-            say(f"Summarizing part {i}/{len(parts)}…")
-            chunk = "\n".join(
-                f"[{fmt_ts(u.get('start', u.get('t', 0)))}] {u.get('speaker', '?')}：{u.get('text', '')}"
-                for u in part)
-            partials.append(client.chat([
-                {"role": "system", "content": "你是会议纪要助理。请对这段会议片段做要点摘要，保留人名、数字、决议和待办，原样保留未决问题的关键原话，标明后续已解决的问题，用中文。"},
-                {"role": "user", "content": f"片段 {i}/{len(parts)}：\n{chunk}"},
-            ], max_tokens=1500))
-        merged = "\n\n".join(f"### 片段 {i}\n{p}" for i, p in enumerate(partials, 1))
-        say("Merging into full notes…")
-        raw = client.chat([{"role": "system", "content": prompt},
-                           {"role": "user", "content": f"以下是同一场会议各片段的摘要，请合并成一份完整纪要：\n\n{merged}"}],
-                          max_tokens=4000)
-
-    obj = extract_json(raw)
-    if obj is None:
-        # 让模型自己修 JSON 语法
-        LOG.warning("纪要 JSON 解析失败，尝试让模型修复")
-        try:
-            say("Notes format was off; fixing automatically…")
-            fixed = client.chat([
-                {"role": "user", "content": (
-                    "下面是上一次输出，JSON 语法有问题（可能少了括号或引号）。\n"
-                    "请只修正语法错误，内容不要改写，不要增删条目，"
-                    "只输出一个合法的 JSON 对象，不要任何解释。\n\n" + raw)},
-            ], max_tokens=4000)
-            obj = extract_json(fixed)
-        except Exception as e:
-            LOG.warning("修复失败：%s", e)
-
-    if obj is None:
-        # 兜底：退回 Markdown 纪要，再解析成结构化
-        LOG.warning("JSON 仍解析不了，改用 Markdown 纪要兜底")
-        try:
-            from transcribe import summarize
-            say("Generating notes with fallback format…")
-            md = summarize(client, utts)
-            struct = markdown_to_struct(md)
-            struct["raw_text"] = md
-            return struct
-        except Exception as e:
-            LOG.warning("Markdown 兜底也失败：%s", e)
-            return {"overview": raw.strip(), "topics": [], "actions": [], "decisions": [],
-                    "risks": [], "participants": [], "raw_text": raw.strip()}
-
+    from meeting_notes import generate
+    obj = generate(client, prompt, transcript_text(utts), directory, say)
     from followups import extract
     out = {
         "followups": extract(obj.get("followups"), utts) if auto_issues else [],
