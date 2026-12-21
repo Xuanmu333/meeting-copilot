@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import followups
 import json
 import os
 import shutil
@@ -18,7 +17,7 @@ import time
 
 import numpy as np
 
-from common import llm_ready, get_logger, load_config, resolve_path
+from common import llm_ready, get_logger, load_config, resolve_path, safe_join
 
 LOG = get_logger("session")
 
@@ -47,6 +46,21 @@ def level_pct(rms: float) -> float:
         return 0.0
     db = 20.0 * np.log10(rms)
     return float(min(1.0, max(0.0, (db + 60.0) / 60.0)))
+
+
+def create_session_directory(root, base_id):
+    """Atomically reserve a folder for a recording or imported audio."""
+    os.makedirs(root, exist_ok=True)
+    sid = base_id
+    suffix = 1
+    while True:
+        path = safe_join(root, sid)
+        try:
+            os.mkdir(path)
+            return sid, path
+        except FileExistsError:
+            suffix += 1
+            sid = f"{base_id}_{suffix}"
 
 
 class LiveSession:
@@ -87,7 +101,7 @@ class LiveSession:
         self.merged = {}
         self.name_map: dict[str, str] = {}       # label -> 显示名（改名/合并后）
         self.markers: list[dict] = []
-        self.insights = {"points": [], "actions": [], "issues": []}
+        self.insights = {"general_questions": [], "topic_questions": []}
         self._insights_running = False
         self.review_topic = ""
         self.wiki = None
@@ -130,7 +144,7 @@ class LiveSession:
         loopbacks, mics = self._resolve_devices()
         if self.sys_dev is None and self.mic_dev is None:
             raise RuntimeError("No audio devices available (no system audio or microphone found).")
-        os.makedirs(self.session_dir, exist_ok=True)
+        self.session_id, self.session_dir = create_session_directory(self.out_root, self.session_id)
 
         from voice_record import Recorder
         from realtime import RealtimeTranscriber
@@ -198,13 +212,29 @@ class LiveSession:
             for err in self.recorder.errors():
                 if err not in self.warnings:
                     self.warnings.append(err)
-        # 3) 实时要点（默认每 45 秒、且有新内容时跑一次）
+        # 3) 实时追问（默认每 45 秒、且有新内容时跑一次）
         if (self.live_insights_enabled and self.rt is not None and self.rt.ready
                 and not self._insights_running
                 and self.utterances
                 and len(self.utterances) != self._last_insight_count
                 and time.time() - self._last_insight_at > 45):
             self.refresh_insights()
+
+    def update_llm(self, llm, auto=None):
+        with self._lock:
+            changed = self.cfg.get("llm") != llm
+            if changed:
+                self.cfg = dict(self.cfg, llm=llm)
+                self.insights = {"general_questions": [], "topic_questions": []}
+                self.review_error = ""
+            was_enabled = self.live_insights_enabled
+            if auto is not None:
+                self.live_insights_enabled = bool(auto)
+            if not self.live_insights_enabled:
+                self._review_pending = False
+            elif changed or not was_enabled:
+                self._last_insight_at = self._last_insight_count = 0
+                self._review_pending = self._insights_running
 
     def refresh_insights(self, topic: str | None = None) -> bool:
         with self._lock:
@@ -225,29 +255,40 @@ class LiveSession:
         return True
 
     def _run_insights(self, scope):
+        from common import LLMClient, model_error_message
+        from insights import live_insights
+        cfg = self.cfg
         try:
-            from common import LLMClient
-            from insights import live_insights
-            llm_cfg = self.cfg.get("llm", {})
-            client = LLMClient(self.cfg)
+            client = LLMClient(cfg)
             if not client.enabled:
                 return
             with self._lock:
-                utts_copy = [dict(u, speaker=self.name_map.get(u["speaker"], u["speaker"])) for u in self.utterances]
-            res = live_insights(
-                client, utts_copy, topic=scope,
-                knowledge=self.wiki.context(scope + " " + " ".join(u["text"] for u in utts_copy[-3:]), for_review=True)
-                if self.wiki and self.wiki.mode == "learn" else "",
-                auto_actions=bool(llm_cfg.get("auto_actions", True)),
-                auto_issues=bool(llm_cfg.get("auto_issues", True)),
-            )
+                rows = [dict(u, speaker=self.name_map.get(u["speaker"], u["speaker"]))
+                        for u in self.utterances[-120:]]
+            knowledge = ""
+            if self.wiki:
+                try:
+                    policy = self.wiki.policy
+                    if policy["mode"] == "learn":
+                        query = scope + " " + " ".join(u["text"] for u in rows[-3:])
+                        context = self.wiki.context(query, for_review=True)
+                        if self.wiki.policy == policy:
+                            knowledge = context
+                except Exception:
+                    LOG.warning("Knowledge lookup unavailable for live questions")
+            if self._stop_evt.is_set() or cfg is not self.cfg:
+                return
+            res = live_insights(client, rows, topic=scope, knowledge=knowledge)
             with self._lock:
-                if scope != self.review_topic:
-                    res["topic_questions"] = []
-                    res["detected_topic"] = ""
-                self.insights = res
-        except Exception:
-            self.review_error = "Generation failed. Check the AI model connection and refresh."
+                if cfg is self.cfg and scope == self.review_topic:
+                    self.insights = res
+                    self.review_error = ""
+        except Exception as exc:
+            message = model_error_message(exc)
+            LOG.warning("Live questions: %s", message)
+            with self._lock:
+                if cfg is self.cfg and scope == self.review_topic:
+                    self.review_error = message
         finally:
             with self._lock:
                 self._insights_running = False
@@ -420,6 +461,7 @@ class LiveSession:
                 utts = self._fallback_utterances()
                 if not utts:
                     raise
+                self.post["warning"] = "Refinement failed. Notes use live captions. Re-transcribe the recording to retry."
             # 套用界面里改过的说话人名字
             if self.name_map:
                 for u in utts:
@@ -446,7 +488,6 @@ class LiveSession:
                     "title": self.title, "duration": self.elapsed(),
                     "started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.started_at)),
                 })
-                followups.from_summary(self.session_dir, struct)
             else:
                 self.post["error"] = "No AI model configured, so only the transcript was created (Settings → AI model)."
             self.post["done"] = True
@@ -522,6 +563,14 @@ class LiveSession:
             review = {"topic": self.review_topic, "error": self.review_error, "auto": self.live_insights_enabled,
                       "configured": llm_ready(llm)}
 
+        if self.wiki and not self.ended_at:
+            try:
+                policy = self.wiki.policy
+            except (ValueError, OSError):
+                policy = {"mode": "unavailable"}
+            review["knowledge_revision"] = self.wiki.revision
+            review["knowledge_mode"] = policy["mode"]
+            review["knowledge_scope"] = self.wiki.scope_id(policy)
         tracks = {}
         if self.recorder is not None:
             for n, t in self.recorder.tracks.items():

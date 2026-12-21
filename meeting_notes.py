@@ -41,7 +41,7 @@ def split_text(text, limit):
 
 def combine(parts):
     result = {"overview": "\n".join(p["overview"] for p in parts)}
-    for key in ("topics", "decisions", "actions", "risks", "participants", "followups"):
+    for key in ("topics", "decisions", "actions", "risks", "participants"):
         rows = []
         for part in parts:
             for row in part.get(key) or []:
@@ -75,7 +75,7 @@ def generate(client, prompt, text, directory, say):
             raise ValueError("Invalid or empty notes") from None
         if not isinstance(obj, dict) or not isinstance(obj.get("overview"), str) or not obj["overview"].strip():
             raise ValueError("Empty overview")
-        for key in ("topics", "decisions", "actions", "risks", "participants", "followups"):
+        for key in ("topics", "decisions", "actions", "risks", "participants"):
             if obj.get(key) is not None and not isinstance(obj[key], list):
                 raise ValueError("Invalid notes schema")
         return obj
@@ -89,7 +89,7 @@ def generate(client, prompt, text, directory, say):
             obj = request(chunk, max(768, 2048 >> depth))
         except (ValueError, RuntimeError) as exc:
             if depth >= 4 or len(chunk) < 2 or not re.search(
-                    r"context|token limit|too long|too large|超长|上下文|413|empty|invalid notes|truncated|maximum length",
+                    r"context|token limit|too long|too large|超长|上下文|413|empty|incomplete or invalid output|invalid notes|truncated|maximum length",
                     str(exc), re.I):
                 raise
             if len(chunk) < 256:

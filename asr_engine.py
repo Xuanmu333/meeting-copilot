@@ -68,7 +68,7 @@ def chunk_by_energy(audio: np.ndarray, max_sec: float = 8.0, min_sil: float = 0.
         runs.append((start, last + 1))
 
     # 2) 相邻话轮合并，但不超过 max_sec
-    max_f = int(max_sec / frame_sec)
+    max_f = max(1, int(max_sec / frame_sec))
     merged: list[tuple[int, int]] = []
     for s, e in runs:
         if merged and e - merged[-1][0] <= max_f:
@@ -83,6 +83,14 @@ def chunk_by_energy(audio: np.ndarray, max_sec: float = 8.0, min_sil: float = 0.
         e2 = min(frames, e + pad)
         if (e2 - s2) * frame_sec < 0.2:
             continue
+        # Continuous speech may never reach the silence threshold. Split near
+        # the quietest frame before the limit, keeping all samples exactly once.
+        while e2 - s2 > max_f:
+            lo = s2 + max(1, max_f * 3 // 4)
+            hi = min(s2 + max_f, e2 - 1)
+            cut = lo + int(np.argmin(rms[lo:hi+1]))
+            out.append((s2 * frame_sec, audio[s2 * n_frame:cut * n_frame]))
+            s2 = cut
         out.append((s2 * frame_sec, audio[s2 * n_frame:e2 * n_frame]))
     return out
 

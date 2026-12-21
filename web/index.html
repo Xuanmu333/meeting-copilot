@@ -46,11 +46,6 @@
             <span>Meetings</span>
             <span class="nav-count" id="navMeetingCount"></span>
           </a>
-          <a class="nav-item" data-view="followups" href="#followups">
-            <svg viewBox="0 0 24 24"><path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/></svg>
-            <span>Action items</span>
-            <span class="nav-count warn" id="followupBadge"></span>
-          </a>
           <a class="nav-item" data-view="kb" href="#kb">
             <svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg>
             <span>Knowledge</span>
@@ -172,7 +167,7 @@
                       <span class="switch"><input type="checkbox" id="optRealtime" checked /><span></span></span>
                     </label>
                     <label class="toggle-card">
-                      <span class="tc-text"><b>AI copilot</b><small>Live highlights and review questions</small></span>
+                      <span class="tc-text"><b>AI copilot</b><small>Live follow-up questions while you talk</small></span>
                       <span class="switch"><input type="checkbox" id="optInsights" checked /><span></span></span>
                     </label>
                   </div>
@@ -234,7 +229,7 @@
                 </div>
                 <button class="btn secondary" id="btnMark" type="button">
                   <svg viewBox="0 0 24 24"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
-                  Highlight
+                  Bookmark
                 </button>
                 <button class="btn secondary" id="btnPause" type="button">
                   <svg viewBox="0 0 24 24" id="icoPause"><path d="M9 6v12M15 6v12"/></svg>
@@ -249,7 +244,12 @@
 
             <div id="liveWarnings"></div>
 
-            <div class="live-grid">
+            <div class="seg-tabs live-switch" id="liveSwitch">
+              <button class="seg" type="button" data-column="transcript">Transcript</button>
+              <button class="seg active" type="button" data-column="questions">Questions</button>
+              <button class="seg" type="button" data-column="answers">Answers</button>
+            </div>
+            <div class="live-grid" data-column="questions">
               <section class="card transcript-card">
                 <div class="tc-head">
                   <div class="tc-title">
@@ -259,9 +259,9 @@
                   <div class="tc-tools">
                     <div class="search-inline">
                       <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-                      <input id="liveSearch" placeholder="Search transcript" />
+                      <input id="liveSearch" type="search" autocomplete="off" spellcheck="false" placeholder="Search transcript" />
                     </div>
-                    <button class="icon-btn" id="btnFilterMarked" type="button" title="Show highlights only">
+                    <button class="icon-btn" id="btnFilterMarked" type="button" title="Show bookmarks only">
                       <svg viewBox="0 0 24 24"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
                     </button>
                   </div>
@@ -270,20 +270,16 @@
                 <div class="caption-bar hidden" id="subtitleBar"></div>
               </section>
 
-              <aside class="card side-panel">
-                <div class="seg-tabs" role="tablist" id="sideTabs">
-                  <button class="seg active" data-side="copilot" type="button">Copilot</button>
-                  <button class="seg" data-side="highlights" type="button">Highlights</button>
-                  <button class="seg" data-side="people" type="button">People <span class="seg-count" id="spkCount">0</span></button>
+              <aside class="card side-panel question-panel" aria-labelledby="questionTitle">
+                <div class="answer-head">
+                  <h3 id="questionTitle">Questions</h3>
+                  <button class="btn ghost xs" id="btnReviewRefresh" type="button">
+                    <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>Refresh
+                  </button>
                 </div>
 
-                <div class="side-body" data-pane="copilot">
-                  <div class="pane-head">
-                    <p class="pane-status" id="reviewStatus" role="status"></p>
-                    <button class="btn ghost xs" id="btnReviewRefresh" type="button">
-                      <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>Refresh
-                    </button>
-                  </div>
+                <div class="side-body">
+                  <p class="pane-status" id="reviewStatus" role="status"></p>
                   <div class="q-block">
                     <div class="q-label">General follow-ups</div>
                     <div class="review-questions" id="reviewGeneral"></div>
@@ -295,28 +291,18 @@
                       <button class="btn secondary sm" type="submit">Apply</button>
                     </form>
                     <div class="review-questions" id="reviewScoped"></div>
-                    <div id="relatedFollowups"></div>
                   </div>
                 </div>
+              </aside>
 
-                <div class="side-body hidden" data-pane="highlights">
-                  <div class="pane-head">
-                    <p class="pane-status">Updated automatically as the conversation evolves.</p>
-                    <button class="btn ghost xs" id="btnRefreshInsights" type="button">
-                      <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>Refresh
-                    </button>
-                  </div>
-                  <div id="aiLiveBody"></div>
+              <aside class="card side-panel answer-panel" aria-labelledby="answerTitle">
+                <div class="answer-head">
+                  <h3 id="answerTitle">Answers from Knowledge</h3>
+                  <button class="btn ghost xs" id="refreshReferences" type="button">
+                    <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>Refresh
+                  </button>
                 </div>
-
-                <div class="side-body hidden" data-pane="people">
-                  <div class="pane-head">
-                    <p class="pane-status">Speakers are identified by voiceprint.</p>
-                    <button class="btn ghost xs" id="btnSpkManage" type="button">Manage</button>
-                  </div>
-                  <div class="talkbar" id="talkBar"></div>
-                  <div class="speaker-list" id="speakerList"></div>
-                </div>
+                <div class="side-body" id="liveReferences" aria-live="polite"></div>
               </aside>
             </div>
           </div>
@@ -367,7 +353,7 @@
             <div class="toolbar">
               <div class="search-field">
                 <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-                <input id="histSearch" placeholder="Search by title, speaker or keyword" />
+                <input id="histSearch" type="search" autocomplete="off" spellcheck="false" readonly onfocus="this.removeAttribute('readonly')" placeholder="Search by title, speaker or keyword" />
               </div>
               <div class="toolbar-right">
                 <select id="histSort" class="input sm auto">
@@ -390,36 +376,6 @@
           </div>
         </section>
 
-        <!-- ============ Action items ============ -->
-        <section class="view hidden" id="view-followups">
-          <div class="page wide">
-            <div class="page-head">
-              <div>
-                <h1 class="page-title">Action items</h1>
-                <p class="page-sub">Track open questions and commitments across meetings until they are resolved.</p>
-              </div>
-              <div class="page-actions">
-                <button class="btn primary" id="addFollowup" type="button">
-                  <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-                  New action item
-                </button>
-              </div>
-            </div>
-            <div class="stats compact" id="followupStats"></div>
-            <div class="toolbar">
-              <div class="seg-tabs inline" id="followupSeg">
-                <button class="seg active" data-filter="open" type="button">Open</button>
-                <button class="seg" data-filter="closed" type="button">Closed</button>
-              </div>
-              <select id="followupFilter" class="hidden"><option value="open">open</option><option value="closed">closed</option></select>
-            </div>
-            <div class="card table-card">
-              <div class="fu-head"><span>Item</span><span>Status</span><span>Owner</span><span>Follow up</span><span></span></div>
-              <div id="followupList"></div>
-            </div>
-          </div>
-        </section>
-
         <!-- ============ Knowledge ============ -->
         <section class="view hidden" id="view-kb">
           <div class="page wide">
@@ -428,14 +384,17 @@
                 <h1 class="page-title">Knowledge</h1>
                 <p class="page-sub" id="uploadStatus" role="status">Ask questions across meetings and imported documents.</p>
               </div>
-              <div class="page-actions">
-                <button class="btn secondary" id="browseMaterials" type="button">Browse sources</button>
-                <button class="btn secondary" id="importMaterial" type="button">Paste text</button>
-                <button class="btn primary" id="uploadMaterials" type="button">
-                  <svg viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5"/><path d="M20 15v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4"/></svg>
-                  Upload documents
-                </button>
-                <input type="file" id="wikiFiles" accept=".md,.markdown,.txt" multiple hidden>
+              <div class="page-actions-wrap">
+                <div class="page-actions">
+                  <button class="btn secondary" id="browseMaterials" type="button">Browse sources</button>
+                  <button class="btn secondary" id="importMaterial" type="button">Paste text</button>
+                  <button class="btn primary" id="uploadMaterials" type="button" title="Supported formats: Markdown (.md) and plain text (.txt), UTF-8, up to 2 MB each">
+                    <svg viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5"/><path d="M20 15v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4"/></svg>
+                    Upload documents
+                  </button>
+                  <input type="file" id="wikiFiles" accept=".md,.markdown,.txt" multiple hidden>
+                </div>
+                <div class="format-note">Supported formats: <code>.md</code>, <code>.txt</code> · UTF-8 · up to 2 MB per file</div>
               </div>
             </div>
 
@@ -449,7 +408,7 @@
               <section class="card chat-card">
                 <div class="kb-chat" id="kbChat"></div>
                 <div class="chat-input">
-                  <input id="kbQuestion" class="input lg" placeholder="Ask anything about your meetings — e.g. What risks were raised last week?" />
+                  <input id="kbQuestion" class="input lg" autocomplete="off" readonly onfocus="this.removeAttribute('readonly')" placeholder="Ask anything about your meetings — e.g. What risks were raised last week?" />
                   <button class="btn primary" id="btnKbAsk" type="button">
                     <svg viewBox="0 0 24 24"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/></svg>
                     Ask
@@ -462,7 +421,7 @@
               <div class="toolbar">
                 <div class="search-field grow">
                   <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-                  <input id="kbSearch" placeholder="Search knowledge pages and transcripts" />
+                  <input id="kbSearch" type="search" name="kb_query_nofill" autocomplete="off" spellcheck="false" readonly onfocus="this.removeAttribute('readonly')" placeholder="Search knowledge pages and transcripts" />
                 </div>
                 <select id="wikiKind" class="input sm auto">
                   <option value="">All knowledge</option>

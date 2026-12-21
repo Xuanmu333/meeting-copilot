@@ -97,7 +97,7 @@ def learn(client, rows, topics, enabled):
                 if len(names) != 1:
                     continue
                 person = names.pop()
-                if re.fullmatch(r"(?:说话人|远端|本机|麦克风|speaker|参会人|资料原文|我|\?)[\s_#?\-\dA-Z]*|me", person, re.I):
+                if re.fullmatch(r"(?:说话人|远端|本机|麦克风|speaker|参会人|资料原文|我|\?)[\s_#?\-\dA-Z]*|mic(?:\s+([A-Z]|\d+|\?))?|me", person, re.I):
                     continue
             cards.append({"kind": c["kind"], "topic": c["topic"].strip()[:100],
                           "text": c["text"].strip()[:1000], "person": person,
@@ -260,6 +260,7 @@ class MeetingWiki:
         self.store = self.root / ".meeting-wiki"
         self.brain = GBrain(self.store / "engine")
         self.entries = []
+        self.revision = 0
         self.version = {}
         self.note = ""
         self.busy = False
@@ -322,6 +323,43 @@ class MeetingWiki:
         found.update({sid: [fingerprint(path)] for sid, path in self.materials().items() if sid not in excluded})
         return found
 
+    def forget_trashed(self, names):
+        """Invalidate generated copies on permanent deletion, even with indexing off."""
+        if not names or not self.store.is_dir():
+            return
+        ids = {re.sub(r"-[0-9]{6}$", "", name) for name in names}
+        ids = {sid for sid in ids if not (self.root / sid).exists()}
+        if not ids:
+            return
+        if not self.lock.acquire(timeout=1):
+            raise ValueError("Knowledge update in progress. Retry deletion when it finishes.")
+        try:
+            with closing(sqlite3.connect(self.store / "writer.sqlite", timeout=1)) as guard:
+                guard.execute("BEGIN IMMEDIATE")
+                keys = {"meeting-" + slug(sid) for sid in ids}
+                # Shared topic pages and syntheses will be rebuilt from remaining evidence.
+                for path in (self.store / "pages").glob("*.md"):
+                    if not re.fullmatch(r"(case|question|person)-[a-f0-9]{24}", path.stem):
+                        continue
+                    text = path.read_text(encoding="utf-8")
+                    if any("[[meeting-" + slug(sid) + "]]" in text for sid in ids):
+                        keys.add(path.stem)
+                for sid in ids:
+                    (self.store / "cache" / (slug(sid) + ".json")).unlink(missing_ok=True)
+                for key in keys:
+                    (self.store / "pages" / (key + ".md")).unlink(missing_ok=True)
+                    (self.store / "synthesis" / (key + ".json")).unlink(missing_ok=True)
+                self.entries = [e for e in self.entries if e["key"] not in keys]
+                self.version = {}
+                self.revision += 1
+                marker = self.store / "indexed.json"
+                if marker.exists() and self.brain.exe:
+                    previous = json.loads(marker.read_text(encoding="utf-8"))
+                    self.brain.sync(self.store / "pages", False, keys.intersection(previous))
+                    atomic(marker, json.dumps({k: v for k, v in previous.items() if k not in keys}))
+        finally:
+            self.lock.release()
+
     def update(self, cfg):
         mode = self.mode
         if mode == "off" or not self.lock.acquire(blocking=False):
@@ -347,6 +385,8 @@ class MeetingWiki:
         version = dict(inputs=stamps, policy=signature)
         if version == self.version:
             return
+        # Partial updates can replace cached cards and entries before index sync succeeds.
+        self.version = {}
         self.brain.configure()
         cache = self.store / "cache"
         docs = self.store / "pages"
@@ -389,8 +429,16 @@ class MeetingWiki:
                 saved = cache / (slug(sid) + ".json")
                 record = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {}
                 if record.get("version") != [stamp, signature]:
-                    cards = learn(client, rows, list(topics)[-40:], lambda: self.mode == mode and sid not in self.policy["excluded"])
-                    if self.mode != mode or self.sources().get(sid) != stamp:
+                    paths = [material_ids[sid]] if material else [d / "transcript.json", d / "session.json"]
+
+                    def current_source():
+                        policy = self.policy
+                        return (policy["mode"] == mode and sid not in policy["excluded"]
+                                and not paths[0].parent.is_symlink() and not any(p.is_symlink() for p in paths)
+                                and [fingerprint(p) for p in paths] == stamp)
+
+                    cards = learn(client, rows, list(topics)[-40:], current_source)
+                    if not current_source():
                         return
                     record = {"version": [stamp, signature], "cards": cards}
                     atomic(saved, json.dumps(record, ensure_ascii=False))
@@ -462,6 +510,7 @@ class MeetingWiki:
             if path.stem not in pages:
                 path.unlink(missing_ok=True)
         self.entries = entries
+        self.revision += 1
         self.note = ("Some meeting summaries didn't finish; retrying automatically" if errors else
                      "Set up an AI model first" if mode == "learn" and not client.enabled else "")
         marker = self.store / "indexed.json"
@@ -508,6 +557,46 @@ class MeetingWiki:
             head = rerank_evidence(query, head, self.brain)
         return head[:limit]
 
+    def live_references(self, recent, current_id):
+        """Retrieve prior evidence, anchored to the latest substantive turn."""
+        if self.mode == "off":
+            return []
+        filler = r"这个|那个|我们|你们|他们|问题|一下|现在|什么|怎么样|怎么|有没有|没有|可以|需要|确认|继续|讨论|还是|上次|今天|目前|是否|已经|结果|情况|时候|好的|谢谢|大家"
+        stop = set("the and was are for this that have has can could how what when with did our about from any update please".split())
+
+        def keywords(text):
+            return {t for t in terms(re.sub(filler, " ", text)) if len(t) >= 2 and t not in stop}
+
+        recent = [t.strip()[-220:] for t in recent[-3:] if t.strip()]
+        anchor = next(filter(bool, map(keywords, reversed(recent))), set())
+        if not anchor:
+            return []
+        hits = self.search(" ".join(recent)[-350:], limit=16)
+        results, used = [], set()
+        for hit in sorted(hits, key=lambda e: e["kind"] != "case"):
+            if hit["kind"] not in ("source", "case"):
+                continue
+            text = hit.get("finding") or hit["text"]
+            if not text.strip() or text.rstrip().endswith(("?", "？")):
+                continue
+            matches = anchor & keywords(text)
+            if len(matches) < 2 and not any(t.isascii() and len(t) >= 3 for t in matches):
+                continue
+            sources = []
+            for ref in hit.get("evidence", [hit]):
+                sid = ref.get("session_id", hit["session_id"])
+                sources.append(dict(id=sid, title=ref.get("title", hit["title"]),
+                                    date=ref.get("started_at", hit["started_at"]),
+                                    speaker=ref["speaker"], start=ref["start"], paragraph=ref.get("paragraph")))
+            ids = {s["id"] for s in sources}
+            if current_id in ids or current_id in hit.get("depends", {}) or ids <= used:
+                continue
+            used.update(ids)
+            results.append(dict(text=text, kind=hit["kind"], sources=sources))
+            if len(results) == 3:
+                break
+        return results
+
     def context(self, query, ids=None, *, for_review=False):
         hits = self.search(query, ids=ids, limit=8)
         if for_review and self.mode == "learn" and query.strip():
@@ -522,6 +611,18 @@ class MeetingWiki:
 
     def scope_id(self, policy):
         return slug(str(self.root) + json.dumps(policy, sort_keys=True))
+
+    def chat_scope(self, cfg, policy, sources, ids=None):
+        # Chat may include older realtime-only sessions when indexing is disabled.
+        if policy["mode"] == "off":
+            sources = dict(sources)
+            for path in self.root.glob("*/realtime.jsonl"):
+                sid = path.parent.name
+                if sid not in sources and not sid.startswith(".") and sid not in policy["excluded"]:
+                    sources[sid] = [fingerprint(path)]
+        llm = (cfg or {}).get("llm") or {}
+        target = [llm.get(key) for key in ("provider", "base_url", "model")]
+        return self.scope_id([policy, sources, ids or [], target])
 
     def status(self, cfg=None):
         policy = self.policy
@@ -557,7 +658,7 @@ class MeetingWiki:
             elif done == len(sources):
                 state = "Summaries complete"
         material_ids = self.materials()
-        return {"mode": mode, "scope": self.scope_id(policy), "engine": ("GBrain hybrid search" if self.brain.hybrid else "GBrain keyword search") if self.brain.ready else "Local knowledge pages",
+        return {"mode": mode, "scope": self.chat_scope(cfg, policy, sources), "engine": ("GBrain hybrid search" if self.brain.hybrid else "GBrain keyword search") if self.brain.ready else "Local knowledge pages",
                 "meetings": sum(sid not in material_ids for sid in sources), "materials": sum(sid in material_ids for sid in sources), "busy": self.busy, "note": self.note,
                 "learning": {"state": state, "model": model, "completed": done, "total": len(sources),
                              "counts": counts, "last_success": last}}

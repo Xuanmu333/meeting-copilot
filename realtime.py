@@ -89,12 +89,6 @@ class RealtimeTranscriber:
             self._thread.join(timeout=timeout)
             if self._thread.is_alive():
                 LOG.warning("实时转写线程未在 %ss 内退出", timeout)
-        if self._fh is not None:
-            try:
-                self._fh.close()
-            except Exception:
-                pass
-            self._fh = None
         if self.dropped:
             LOG.warning("实时转写丢弃 %d 个音频块（识别跟不上）", self.dropped)
 
@@ -143,6 +137,12 @@ class RealtimeTranscriber:
             self.error = f"{type(e).__name__}: {e}"
             LOG.error("实时转写出错：%s", self.error)
             self.ui_q.put({"type": "status", "text": f"Live transcription unavailable: {self.error}"})
+        finally:
+            self.ready = False
+            self.engine = self.vad = self.extractor = None
+            if self._fh is not None:
+                self._fh.close()
+                self._fh = None
 
     def _segmenter(self, track: str, frames: np.ndarray, t_rel: float, sr: int):
         st = self._buffers.get(track)

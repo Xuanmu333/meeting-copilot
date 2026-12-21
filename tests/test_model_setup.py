@@ -84,3 +84,25 @@ class SenseVoiceSetupTests(unittest.TestCase):
             self.assertEqual(setup_models.main(), 1)
         self.assertNotIn("proxy.example.invalid", self.stdout.getvalue())
         self.assertIn("已配置", self.stdout.getvalue())
+
+    def test_check_large_verifies_live_refinement_and_speaker_models_without_download(self):
+        self.cfg["asr"]["backend"] = "qwen3-asr-0.6b"
+        paths = [self.root / name for name in (setup_models.V2, setup_models.SILERO)]
+        for folder, names in ((setup_models.QWEN_ASR_DIR, setup_models.QWEN_ASR_FILES),
+                              (setup_models.QWEN_LARGE_DIR, setup_models.QWEN_LARGE_FILES)):
+            paths.extend(self.root / folder / name for name in names)
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        with patch.object(setup_models, "load_config", return_value=self.cfg), \
+             patch.object(setup_models, "resolve_path", side_effect=lambda p: str(self.root / p)), \
+             patch.object(setup_models, "_download") as download, \
+             patch.object(sys, "argv", ["setup_models.py", "--large", "--check"]):
+            self.assertEqual(setup_models.main(), 0)
+            for path in paths:
+                with self.subTest(path=path.name):
+                    path.unlink()
+                    self.assertEqual(setup_models.main(), 1)
+                    path.write_bytes(b"fixture")
+            download.assert_not_called()
+            self.assertEqual(self.cfg["asr"]["backend"], "qwen3-asr-0.6b")

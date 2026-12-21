@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""LLM 侧的结构化能力：会议纪要（JSON）、实时要点、汇报邮件、会议问答。
+"""LLM 侧的结构化能力：会议纪要（JSON）、实时提问、汇报邮件、会议问答。
 
 界面需要结构化数据（卡片、表格、标签页），所以这里让模型直接吐 JSON，
 再用容错解析拿回来；解析失败就退化成纯文本，前端照样能显示。
@@ -140,12 +140,10 @@ SUMMARY_JSON_PROMPT = """你是一位专业的会议纪要助理。下面是一�
   "actions": [{{"task": "待办事项", "owner": "负责人（没有就填—）", "due": "截止时间（没有就填—）", "status": "未开始|进行中|已完成"}}],
   "decisions": ["明确达成的决议"],
   "risks": ["未决问题、风险或依赖"],
-  "followups": [{{"title": "会末仍待验证且需要跟进的具体问题", "quote": "逐字引用一条支持该判断的发言片段"}}],
   "participants": [{{"name": "发言人", "role": "主持人|参会人", "points": ["他的主要观点或贡献"]}}]
 }}
 
 要求：
-- followups 只收录讨论结束后仍影响推进的问题，排除已回答的问题和一般风险。原文缺失时留空。
 - 忠实于原文，不编造；没有内容的数组就填空数组 []；
 - {detail}
 - {lang}
@@ -247,9 +245,7 @@ def structured_summary(client: LLMClient, utts: list[dict], *, detail: str = "st
     )
     from meeting_notes import generate
     obj = generate(client, prompt, transcript_text(utts), directory, say)
-    from followups import extract
     out = {
-        "followups": extract(obj.get("followups"), utts) if auto_issues else [],
         "overview": _str(obj.get("overview")),
         "topics": [{"title": _str(t.get("title")) if isinstance(t, dict) else _str(t),
                     "detail": _str(t.get("detail")) if isinstance(t, dict) else ""}
@@ -373,15 +369,12 @@ def struct_to_slides_html(s: dict, meta: dict | None = None) -> str:
     )
 
 
-# ------------------------------------------------------------------ 实时要点
+# ------------------------------------------------------------------ 实时提问
 
-LIVE_PROMPT = """你是会议实时助手。下面是会议进行到目前为止的转写内容（每行 [时间] 发言人：内容）。
+LIVE_PROMPT = """你是会议实时助手。下面是近期会议转写内容（每行 [时间] 发言人：内容）。
 
 请只输出一个 JSON 对象：
 {{
-  "points": ["已经出现的关键要点，每条一句话"],
-  "actions": [{{"task": "待办", "owner": "负责人或—", "due": "期限或—"}}],
-  "issues": ["提出的问题、风险或待确认事项"],
   "general_questions": ["可当场提出的通用追问"],
   "detected_topic": "未指定主题时，根据近期发言明确识别出的主题；证据不足时留空",
   "topic_questions": ["针对所选或识别主题的追问"]
@@ -397,22 +390,30 @@ LIVE_PROMPT = """你是会议实时助手。下面是会议进行到目前为止
 
 
 def live_insights(client: LLMClient, utts: list[dict], limit: int = 6,
-                  auto_actions: bool = True, auto_issues: bool = True, topic: str = "", knowledge: str = "") -> dict:
+                  topic: str = "", knowledge: str = "") -> dict:
     if not client.enabled or not utts:
-        return {"points": [], "actions": [], "issues": [], "general_questions": [], "topic_questions": []}
-    text = transcript_text(utts[-120:])[-client.max_input_chars:]
-    raw = client.chat([{"role": "system", "content": LIVE_PROMPT.format(limit=limit)},
-                       {"role": "user", "content": json.dumps({"transcript": text, "scope": topic, "history": knowledge}, ensure_ascii=False)}],
-                      max_tokens=2000, retries=2)
-    obj = extract_json(raw)
-    if not isinstance(obj, dict) or not isinstance(obj.get("general_questions"), list):
-        raise ValueError("Live review returned incomplete data")
+        return {"general_questions": [], "topic_questions": []}
+    text = transcript_text(utts[-120:])
+    budget = min(client.max_input_chars, 6000)
+    for attempt in range(2):
+        history = knowledge[:budget // 3] if not attempt else ""
+        payload = {"transcript": text[-(budget-len(history)):], "scope": topic, "history": history}
+        try:
+            raw = client.chat([{"role": "system", "content": LIVE_PROMPT.format(limit=limit)},
+                               {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+                              max_tokens=1200 if not attempt else 800, retries=1)
+            obj = extract_json(raw)
+            if isinstance(obj, dict) and isinstance(obj.get("general_questions"), list) and isinstance(obj.get("topic_questions", []), list):
+                break
+            if attempt:
+                raise ValueError("Live review returned invalid question data")
+        except RuntimeError as exc:
+            if attempt or not re.search(r"context|token limit|too long|too large|上下文|413|empty response|incomplete or invalid output|truncated|timed out|HTTP 5\d\d", str(exc), re.I):
+                raise
+        budget = min(budget // 2, 1200)
 
     def questions(field):
-        values = obj.get(field)
-        if not isinstance(values, list):
-            raise ValueError("Live review returned a malformed question list")
-        return list(dict.fromkeys(v.strip() for v in values if isinstance(v, str) and v.strip()))[:5]
+        return list(dict.fromkeys(v.strip() for v in obj.get(field, []) if isinstance(v, str) and v.strip()))[:5]
 
     detected = obj.get("detected_topic")
     detected = detected.strip()[:100] if not topic and isinstance(detected, str) else ""
@@ -420,12 +421,6 @@ def live_insights(client: LLMClient, utts: list[dict], limit: int = 6,
         "detected_topic": detected,
         "general_questions": questions("general_questions"),
         "topic_questions": questions("topic_questions") if topic or detected else [],
-        "points": [_str(x) for x in _as_list(obj.get("points")) if _str(x)][:limit],
-        "actions": ([{"task": _str(a.get("task")), "owner": _str(a.get("owner")) or "—",
-                      "due": _str(a.get("due")) or "—"}
-                     for a in _as_list(obj.get("actions")) if isinstance(a, dict)][:limit]
-                    if auto_actions else []),
-        "issues": ([_str(x) for x in _as_list(obj.get("issues")) if _str(x)][:limit] if auto_issues else []),
     }
 
 

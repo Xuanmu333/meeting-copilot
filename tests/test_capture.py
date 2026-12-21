@@ -38,6 +38,18 @@ class StereoInput:
 
 
 class TestCapture(unittest.TestCase):
+    def test_recording_cannot_reuse_existing_session_directory(self):
+        with TemporaryDirectory() as root:
+            session = LiveSession({}, title="test", sys_id=None, mic_id=None, out_root=root, realtime_enabled=False)
+            previous = Path(session.session_dir)
+            previous.mkdir()
+            session.mic_dev = Mock()
+            with patch.object(session, "_resolve_devices", return_value=([], [])), \
+                    patch("voice_record.Recorder"), patch("session_manager.threading.Thread"):
+                session.start()
+            self.assertNotEqual(previous, Path(session.session_dir))
+            self.assertFalse((previous / "session.json").exists())
+
     def test_wasapi_opens_stereo_even_when_mono_can_open(self):
         device = Mock(channels=2, samplerate=48000)
         device.recorder.return_value = nullcontext(device)

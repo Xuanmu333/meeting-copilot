@@ -61,7 +61,7 @@ def read_track(path):
         return samples
 
 
-def transcribe_windows(engine, audio, cache, say):
+def transcribe_windows(engine, audio, cache, say, cuts=()):
     size = 300 * 16000
     segments = []
     for pos in range(0, len(audio), size):
@@ -72,7 +72,17 @@ def transcribe_windows(engine, audio, cache, say):
         if path.is_file():
             rows = json.loads(path.read_text(encoding="utf-8"))
         else:
-            rows = run_asr(engine, chunk)
+            rows = []
+            end = pos + len(chunk)
+            start = pos
+            for stop in [c for c in cuts if pos < c < end] + [end]:
+                part = run_asr(engine, audio[start:stop])
+                if start != pos:  # Qwen has segment times only.
+                    for row in part:
+                        row["start"] += (start - pos) / 16000
+                        row["end"] += (start - pos) / 16000
+                rows.extend(part)
+                start = stop
             if len(audio) > size and rows:
                 atomic(path, json.dumps(rows, ensure_ascii=False))
         for row in rows:
@@ -426,17 +436,6 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         a16 = read_track(path)
         if mix or cfg.get("asr", {}).get("cloud_refine"):
             loaded[name] = (a16, 16000)
-        say(f"Transcribing {name} track ({len(a16) / 960000:.1f} min)…")
-        source = [path, os.stat(path).st_mtime_ns, len(a16), str(engine.name), model_override,
-                  cfg.get("asr"), hotwords, prompt]
-        key = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
-        cache = Path(session_dir) / ".asr-parts" / key
-        caches.append(cache)
-        segs = transcribe_windows(engine, a16, cache, say)
-        if not segs:
-            LOG.warning("音轨 %s 没有识别出内容", name)
-            continue
-
         if name == "mic" and not cfg.get("diarization", {}).get("diarize_mic", False):
             diar, label_map, default_label = [], {}, mic_label
         else:
@@ -454,6 +453,25 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
                     LOG.warning("Using original speaker clusters: %s", exc)
             label_map = order
             default_label = f"{remote_prefix}?" if diar else (remote_prefix.strip() or remote_prefix)
+
+        # Qwen returns one timestamp per segment. Never combine successive
+        # speakers into one input and assign all their words to its midpoint.
+        cuts = []
+        if engine.name.startswith("Qwen3-ASR"):
+            turns = sorted(diar)
+            cuts = sorted({round((end + start) * 8000)
+                           for (_, end, prev), (start, _, cur) in zip(turns, turns[1:])
+                           if end <= start and label_map[prev] != label_map[cur]})
+        say(f"Transcribing {name} track ({len(a16) / 960000:.1f} min)…")
+        source = [path, os.stat(path).st_mtime_ns, len(a16), str(engine.name), model_override,
+                  cfg.get("asr"), hotwords, prompt, cuts]
+        key = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+        cache = Path(session_dir) / ".asr-parts" / key
+        caches.append(cache)
+        segs = transcribe_windows(engine, a16, cache, say, cuts)
+        if not segs:
+            LOG.warning("音轨 %s 没有识别出内容", name)
+            continue
 
         pauses = (meta.get("tracks", {}).get(name, {}) or {}).get("pauses") if not single_file else None
         utts = build_utterances(segs, diar, label_map, default_label, pauses)

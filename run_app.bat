@@ -4,12 +4,11 @@ chcp 65001 >nul
 cd /d "%~dp0"
 title Meeting Live Transcription
 
-set "PY=%~dp0.venv\Scripts\python.exe"
-if not exist "%PY%" set "PY=%~dp0python\python.exe"
-if not exist "%PY%" set "PY=C:\Python314\python.exe"
-if not exist "%PY%" set "PY=python"
+set "PY_EXE=%~dp0.venv\Scripts\python.exe"
+if not exist "%PY_EXE%" set "PY_EXE=%~dp0python\python.exe"
+if not exist "%PY_EXE%" set "PY_EXE=python"
 
-"%PY%" app.py %*
+"%PY_EXE%" "%~dp0app.py" %*
 set "EXITCODE=%ERRORLEVEL%"
 if not "%EXITCODE%"=="0" (
   echo.

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import base64
-import followups
+import io
 import voice_profiles as voices
 import json
 import mimetypes
@@ -21,22 +21,24 @@ import time
 import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import BinaryIO
 
-from common import (BASE_DIR, LLMClient, llm_ready, check_models_status, ensure_com,
+from common import (BASE_DIR, LLMClient, llm_ready, model_error_message, check_models_status, ensure_com,
                     ensure_config_file, fmt_ts, get_logger, load_config,
                     open_path_in_os, resolve_path, safe_join)
 from common import realtime_backend
 from meeting_notes import save_notes
 from llm_providers import apply_environment, public_catalog, select_connection
 from meeting_wiki import MeetingWiki
-from session_manager import LiveSession, initials_of, level_pct
+from session_manager import LiveSession, create_session_directory, initials_of, level_pct
 from cloud_transcribe import api_key as transcription_key
 
 LOG = get_logger("server")
 WEB_DIR = os.path.join(BASE_DIR, "web")
 
 AUDIO_EXT = (".wav", ".mp3", ".m4a", ".ogg")
-MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB 上限（导入音频）
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # Legacy Base64 imports
+MAX_AUDIO_BYTES = 4 * 1024**3
 MAX_ATTACH_BYTES = 25 * 1024 * 1024   # 25 MB 上限（会议附件）
 
 
@@ -157,7 +159,7 @@ class App:
         if session_key:
             self.cfg["_transcription_session_key"] = session_key
         if self.session and llm:
-            self.session.cfg = dict(self.session.cfg, llm=self.cfg["llm"])
+            self.session.update_llm(self.cfg["llm"], llm.get("live_insights"))
         return raw
 
 
@@ -392,9 +394,17 @@ def list_trash() -> list[dict]:
     return items
 
 
-def import_audio_session(title: str, filename: str, raw: bytes, auto_process: bool = True) -> dict:
-    if len(raw) > MAX_UPLOAD_BYTES:
-        raise ValueError(f"File is too large (max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
+def import_audio_session(title: str, filename: str, raw: bytes | BinaryIO, auto_process: bool = True,
+                         *, size: int | None = None) -> dict:
+    if isinstance(raw, bytes):
+        size = len(raw)
+        if size > MAX_UPLOAD_BYTES:
+            raise ValueError("Base64 imports are limited to 200 MiB.")
+        raw = io.BytesIO(raw)
+    if not size or size < 0:
+        raise ValueError("Choose a non-empty audio file.")
+    if size > MAX_AUDIO_BYTES:
+        raise ValueError("Audio files can be up to 4 GiB.")
     ext = os.path.splitext(filename or "")[1].lower()
     if ext not in AUDIO_EXT:
         raise ValueError(f"Supported audio formats: {', '.join(AUDIO_EXT)}")
@@ -402,47 +412,60 @@ def import_audio_session(title: str, filename: str, raw: bytes, auto_process: bo
     stamp = time.strftime("%Y%m%d-%H%M%S")
     safe = "".join(ch for ch in base_title if ch.isascii() and (ch.isalnum() or ch in "-_ "))[:40].strip().replace(" ", "_")
     sid = f"{stamp}_{safe}" if safe else f"{stamp}_import"
-    root = APP.out_root()
-    os.makedirs(root, exist_ok=True)
-    base_id = sid
-    suffix = 1
-    while True:
-        d = safe_join(root, sid)
-        try:
-            os.mkdir(d)
-            break
-        except FileExistsError:
-            suffix += 1
-            sid = f"{base_id}_{suffix}"
+    sid, d = create_session_directory(APP.out_root(), sid)
+
+    try:
+        _save_import(d, filename, ext, base_title, raw, size)
+    except Exception:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+
+    if auto_process:
+        do_sum = bool(APP.cfg.get("ui", {}).get("auto_summary", True)) and LLMClient(APP.cfg).enabled
+        reprocess(sid, do_summary=do_sum, do_correct=True)
+    return session_detail(sid)
+
+
+def _save_import(d, filename, ext, base_title, raw, size):
+    import wave
 
     raw_path = os.path.join(d, "sys" + ext)
     with open(raw_path, "wb") as f:
-        f.write(raw)
+        while size:
+            block = raw.read(min(size, 1024**2))
+            if not block:
+                raise ValueError("Audio upload was incomplete.")
+            f.write(block)
+            size -= len(block)
 
     wav_path = os.path.join(d, "sys.wav")
     if ext != ".wav":
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
-            shutil.rmtree(d, ignore_errors=True)
             raise RuntimeError("Non-WAV audio needs ffmpeg to convert. Convert the file to .wav or install ffmpeg.")
         try:
             subprocess.run(
-                [ffmpeg, "-y", "-i", raw_path, "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", wav_path],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=300,
+                [ffmpeg, "-nostdin", "-y", "-i", raw_path, "-vn", "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", wav_path],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300,
             )
-        except Exception as e:
-            shutil.rmtree(d, ignore_errors=True)
-            raise RuntimeError(f"Audio conversion failed: {e}")
+        except (OSError, subprocess.SubprocessError) as e:
+            raise RuntimeError("Audio conversion failed. Check the file and ffmpeg installation.") from e
 
-    import wave as _wave
     try:
-        with _wave.open(wav_path, "rb") as wf:
+        with wave.open(wav_path, "rb") as wf:
             sr = wf.getframerate()
             frames = wf.getnframes()
-            seconds = round(frames / sr, 3) if sr else 0.0
-    except Exception as e:
-        shutil.rmtree(d, ignore_errors=True)
-        raise ValueError(f"Invalid WAV file: {e}")
+            if wf.getsampwidth() != 2:
+                raise ValueError("WAV imports require 16-bit PCM audio.")
+            if not frames or not sr:
+                raise ValueError("The file contains no audio.")
+            # The WAV header can claim more frames than the uploaded file contains.
+            wf.setpos(frames - 1)
+            if len(wf.readframes(1)) != wf.getnchannels() * 2:
+                raise ValueError("Incomplete WAV file.")
+            seconds = round(frames / sr, 3)
+    except (wave.Error, EOFError, RuntimeError) as e:
+        raise ValueError("Invalid WAV file.") from e
 
     sj = {
         "session_dir": d,
@@ -468,11 +491,6 @@ def import_audio_session(title: str, filename: str, raw: bytes, auto_process: bo
     }
     with open(os.path.join(d, "session.json"), "w", encoding="utf-8") as f:
         json.dump(sj, f, ensure_ascii=False, indent=2)
-
-    if auto_process:
-        do_sum = bool(APP.cfg.get("ui", {}).get("auto_summary", True)) and LLMClient(APP.cfg).enabled
-        reprocess(sid, do_summary=do_sum, do_correct=True)
-    return session_detail(sid)
 
 
 # ------------------------------------------------------------------ 后台任务
@@ -535,7 +553,6 @@ def reprocess(sid: str, do_summary: bool = True, do_correct: bool = True):
                 progress=say,
             )
             save_notes(d, struct, meta)
-            followups.from_summary(d, struct)
 
     start_job(sid, work)
 
@@ -570,7 +587,6 @@ def regenerate_summary(sid: str):
         meta = {"title": sj.get("title") or sid, "started_at": sj.get("started_at", ""),
                 "duration": max((u["end"] for u in utts), default=0)}
         save_notes(d, struct, meta)
-        followups.from_summary(d, struct)
 
     start_job(sid, work)
 
@@ -652,6 +668,25 @@ class Handler(BaseHTTPRequestHandler):
             ensure_com()
             u = urllib.parse.urlparse(self.path)
             path = urllib.parse.unquote(u.path)
+            if path == "/api/sessions/import":
+                size = int(self.headers.get("Content-Length") or 0)
+                stream = self.headers.get_content_type() == "application/octet-stream"
+                if size <= 0 or size > (MAX_AUDIO_BYTES if stream else MAX_UPLOAD_BYTES * 4 // 3 + 65536):
+                    self.close_connection = True
+                    if size <= 0:
+                        return self._err("Choose a non-empty audio file.")
+                    return self._err("Audio files can be up to 4 GiB." if stream else
+                                     "Base64 imports are limited to 200 MiB.", 413)
+                if stream:
+                    args = urllib.parse.parse_qs(u.query)
+                    try:
+                        det = import_audio_session(args.get("title", [""])[0], args.get("filename", [""])[0],
+                                                   self.rfile, auto_process=args.get("process", ["1"])[0] != "0",
+                                                   size=size)
+                    except (ValueError, RuntimeError) as e:
+                        self.close_connection = True
+                        return self._err(e)
+                    return self._json({"ok": True, "session": det})
             if path.startswith("/api/voices/"):
                 host = self.headers.get("Host", "")
                 if host not in (f"localhost:{self.server.server_port}", f"127.0.0.1:{self.server.server_port}") or self.headers.get("Origin") != "http://" + host:
@@ -776,35 +811,43 @@ class Handler(BaseHTTPRequestHandler):
         size = os.path.getsize(full)
         ctype = mimetypes.guess_type(full)[0] or "audio/wav"
         rng = self.headers.get("Range")
+        start, end = 0, size - 1
         if rng:
-            m = re.match(r"bytes=(\d*)-(\d*)", rng)
-            start = int(m.group(1)) if m and m.group(1) else 0
-            end = int(m.group(2)) if m and m.group(2) else size - 1
-            end = min(end, size - 1)
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", rng)
+            if not match or not any(match.groups()):
+                return self._err("range", 416)
+            if match[1]:
+                start = int(match[1])
+                if match[2]:
+                    end = min(end, int(match[2]))
+            else:
+                start = max(0, size - int(match[2]))
             if start > end:
                 return self._err("range", 416)
+        remaining = end - start + 1
+        self.send_response(206 if rng else 200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")
+        if rng:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Length", str(remaining))
+        self.end_headers()
+        try:
             with open(full, "rb") as f:
                 f.seek(start)
-                data = f.read(end - start + 1)
-            self.send_response(206)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            try:
-                self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            return
-        with open(full, "rb") as f:
-            data = f.read()
-        self._send(200, data, ctype, {"Accept-Ranges": "bytes"})
+                while remaining:
+                    block = f.read(min(remaining, 1024**2))
+                    if not block:
+                        self.close_connection = True
+                        break
+                    self.wfile.write(block)
+                    remaining -= len(block)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     # ---- GET API
     def _api_get(self, path, qs):
-        if path == "/api/followups":
-            return self._json({"ok": True, "items": followups.items(APP.out_root())})
         if path == "/api/wiki/material":
             return self._json({"ok": True, "material": self.server.wiki().material((qs.get("id") or [""])[0])})
         if path == "/api/wiki/materials":
@@ -921,13 +964,16 @@ class Handler(BaseHTTPRequestHandler):
                 name, ctype = f"{sid}-slides.html", "text/html; charset=utf-8"
             else:
                 p = os.path.join(d, "summary.md")
-                if os.path.exists(p):
-                    with open(p, "r", encoding="utf-8") as f:
-                        data = f.read().encode("utf-8")
-                else:
+                data = b""
+                if os.path.isfile(p):
+                    with open(p, "rb") as f:
+                        data = f.read()
+                if not data.strip():
+                    struct = _read_json(os.path.join(d, "summary.json"), {}) or {}
+                    if not any(struct.get(k) for k in ("overview", "topics", "actions", "decisions", "risks", "participants", "raw_text")):
+                        return self._err("Generate meeting notes before exporting.", 409)
                     from insights import struct_to_markdown
-                    data = struct_to_markdown(_read_json(os.path.join(d, "summary.json"), {}) or {},
-                                              session_meta(d)).encode("utf-8")
+                    data = struct_to_markdown(struct, session_meta(d)).encode("utf-8")
                 name, ctype = f"{sid}-notes.md", "text/markdown; charset=utf-8"
             qname = urllib.parse.quote(name)
             return self._send(200, data, ctype,
@@ -1020,27 +1066,10 @@ class Handler(BaseHTTPRequestHandler):
             ids = [m.get("id") for m in body.get("data", []) if m.get("id")]
             return {"ok": True, "models": ids}
         except Exception as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": model_error_message(e)}
 
     # ---- POST API
     def _api_post(self, path, body):
-        if path == "/api/followups":
-            sid = body.get("session", "")
-            quote, start = "", None
-            if "source_index" in body:
-                followups.validate_session(APP.out_root(), sid)
-                rows = _utterances_of(_session_dir(sid))
-                index = body["source_index"]
-                if type(index) is not int or not 0 <= index < len(rows):
-                    return self._err("Source utterance not found.")
-                quote, start = rows[index]["text"], rows[index]["start"]
-            key = followups.add(APP.out_root(), body.get("title"), sid, quote, start,
-                                body.get("owner", ""), body.get("due", ""))
-            return self._json({"ok": True, "id": key})
-        if path == "/api/followups/update":
-            followups.change(APP.out_root(), body.get("id"), body.get("version"), body.get("state"),
-                             body.get("note"), body.get("owner", ""), body.get("due", ""), body.get("session", ""))
-            return self._json({"ok": True})
         if path == "/api/wiki/materials":
             wiki = self.server.wiki()
             sid = wiki.import_material(body.get("title"), body.get("text"), body.get("kind", "资料"))
@@ -1051,6 +1080,20 @@ class Handler(BaseHTTPRequestHandler):
             wiki.set_mode(body.get("mode"), body.get("excluded"))
             self.server.wiki_wakeup.set()
             return self._json({"ok": True, **wiki.status(APP.cfg)})
+        if path == "/api/session/references":
+            session = APP.session
+            if not session or body.get("session_id") != session.session_id or session.ended_at:
+                return self._err("The meeting has ended or changed.")
+            wiki = self.server.wiki()
+            policy = wiki.policy
+            with session._lock:
+                recent = [u["text"] for u in session.utterances[-3:]]
+                count = len(session.utterances)
+            hits = wiki.live_references(recent, session.session_id)
+            if APP.session is not session or session.ended_at or wiki.policy != policy:
+                return self._err("Meeting or knowledge settings changed. Refresh to try again.")
+            return self._json({"hits": hits, "count": count, "scope": wiki.scope_id(policy)})
+
         if path == "/api/wiki/search":
             hits = self.server.wiki().search(str(body.get("query") or ""), str(body.get("kind") or ""), limit=50)
             return self._json({"ok": True, "hits": hits})
@@ -1135,6 +1178,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "dir": d, "state": APP.session.snapshot()})
 
         if path == "/api/session/new":
+            if APP.session and (not APP.session.ended_at or APP.session.post["running"]):
+                return self._err("Finish the current meeting first.", 409)
             APP.session = None
             return self._json({"ok": True})
 
@@ -1212,6 +1257,7 @@ class Handler(BaseHTTPRequestHandler):
                 with open(tp, "w", encoding="utf-8") as f:
                     json.dump(tj, f, ensure_ascii=False, indent=2)
                 _rewrite_transcript_md(d, tj["utterances"], sj)
+            self.server.wiki_wakeup.set()
             return self._json({"ok": True, "session": session_detail(sid)})
 
         m = re.match(r"^/api/sessions/([^/]+)/speaker/merge$", path)
@@ -1239,6 +1285,7 @@ class Handler(BaseHTTPRequestHandler):
                 with open(tp, "w", encoding="utf-8") as f:
                     json.dump(tj, f, ensure_ascii=False, indent=2)
                 _rewrite_transcript_md(d, tj["utterances"], sj)
+            self.server.wiki_wakeup.set()
             return self._json({"ok": True, "session": session_detail(sid)})
 
         m = re.match(r"^/api/sessions/([^/]+)/attachments$", path)
@@ -1296,25 +1343,30 @@ class Handler(BaseHTTPRequestHandler):
                 d = _session_dir(sid)
             except (FileNotFoundError, ValueError):
                 return self._err("Meeting not found.", 404)
+            if (APP.jobs.get(sid, {}).get("running") or
+                    (APP.session and APP.session.session_id == sid and
+                     (not APP.session.ended_at or APP.session.post["running"]))):
+                return self._err("Wait for recording and processing to finish before deleting.", 409)
             trash = os.path.join(APP.out_root(), ".trash")
             os.makedirs(trash, exist_ok=True)
             dst = os.path.join(trash, f"{sid}-{time.strftime('%H%M%S')}")
             shutil.move(d, dst)
+            self.server.wiki_wakeup.set()
             return self._json({"ok": True, "moved_to": dst})
 
         # ---- 回收站
         if path == "/api/trash/empty":
             trash = os.path.join(APP.out_root(), ".trash")
             if os.path.isdir(trash):
-                for name in os.listdir(trash):
+                names = os.listdir(trash)
+                self.server.wiki().forget_trashed(names)
+                for name in names:
                     full = os.path.join(trash, name)
                     if os.path.isdir(full):
-                        shutil.rmtree(full, ignore_errors=True)
+                        shutil.rmtree(full)
                     elif os.path.isfile(full):
-                        try:
-                            os.remove(full)
-                        except OSError:
-                            pass
+                        os.remove(full)
+                self.server.wiki_wakeup.set()
             return self._json({"ok": True})
 
         m = re.match(r"^/api/trash/([^/]+)/restore$", path)
@@ -1333,6 +1385,7 @@ class Handler(BaseHTTPRequestHandler):
             if os.path.exists(dst):
                 dst = safe_join(APP.out_root(), f"{base_id}_restored_{time.strftime('%H%M%S')}")
             shutil.move(src, dst)
+            self.server.wiki_wakeup.set()
             return self._json({"ok": True, "id": os.path.basename(dst)})
 
         m = re.match(r"^/api/trash/([^/]+)/purge$", path)
@@ -1344,7 +1397,9 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._err("Invalid path.", 400)
             if os.path.isdir(src):
-                shutil.rmtree(src, ignore_errors=True)
+                self.server.wiki().forget_trashed([tid])
+                shutil.rmtree(src)
+                self.server.wiki_wakeup.set()
             return self._json({"ok": True})
 
         m = re.match(r"^/api/sessions/([^/]+)/email$", path)
@@ -1401,9 +1456,16 @@ class Handler(BaseHTTPRequestHandler):
             ids = body.get("session_ids") or []
             wiki = self.server.wiki()
             policy = wiki.policy
-            scope = wiki.scope_id(policy)
+            cfg = APP.cfg
+            sources = wiki.sources()
+            scope = wiki.chat_scope(cfg, policy, sources, ids)
+
+            def scope_changed():
+                current = self.server.wiki()
+                return current.chat_scope(APP.cfg, current.policy, current.sources(), ids) != scope
+
             wiki_context = wiki.context(q, ids=ids)
-            allowed = set(wiki.sources()) if wiki.mode != "off" else None
+            allowed = set(sources) if policy["mode"] != "off" else None
             ctx_parts = [wiki_context] if wiki_context else []
             for m in ([] if wiki_context else list_sessions()):
                 if m["id"] in policy["excluded"] or (ids and m["id"] not in ids) or (allowed is not None and m["id"] not in allowed):
@@ -1417,11 +1479,11 @@ class Handler(BaseHTTPRequestHandler):
                     break
             if not ctx_parts:
                 return self._err("No meeting content available.")
-            if wiki.policy != policy:
+            if scope_changed():
                 return self._err("The meeting scope changed. Please ask again.")
             history = body.get("history") if body.get("scope") == scope else []
-            text = ask(LLMClient(APP.cfg), q, "\n\n".join(ctx_parts), history)
-            if wiki.policy != policy:
+            text = ask(LLMClient(cfg), q, "\n\n".join(ctx_parts), history)
+            if scope_changed():
                 return self._err("The meeting scope changed. Please ask again.")
             return self._json({"ok": True, "text": text, "scope": scope})
 
@@ -1478,12 +1540,15 @@ class Handler(BaseHTTPRequestHandler):
             client = LLMClient({"llm": self._draft_llm(body)})
             try:
                 t0 = time.time()
-                reply = client.chat([{"role": "user", "content": "回复两个字：已连接"}],
-                                    max_tokens=512, retries=1)
-                return self._json({"ok": True, "reply": reply, "seconds": round(time.time() - t0, 2),
-                                   "model": client.model})
+                if not client.enabled:
+                    return self._err("Check the model name, endpoint and API key.")
+                from insights import live_insights
+                result = live_insights(client, [{"speaker": "Test", "text": "模拟会议：交付日期未定，负责人尚未明确。"}])
+                if not result["general_questions"] and not result["topic_questions"]:
+                    return self._err("Connected, but the model returned no questions for the test meeting.")
+                return self._json({"ok": True, "seconds": round(time.time() - t0, 2), "model": client.model})
             except Exception as e:
-                return self._json({"ok": False, "error": str(e)})
+                return self._json({"ok": False, "error": model_error_message(e)})
 
         if path == "/api/quit":
             threading.Thread(target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True).start()

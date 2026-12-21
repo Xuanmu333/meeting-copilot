@@ -195,21 +195,24 @@ def main() -> int:
     print(f"实时转写引擎 = {realtime_backend(cfg)}")
     print(f"代理     = {'已配置' if proxy else '未配置'}")
 
+    ok = True
     for name, url in [(V2, EMB_URL.rsplit("/", 1)[0] + "/" + os.path.basename(V2)),
                       (SILERO, "https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/src/silero_vad/data/silero_vad.onnx")]:
-        if not args.check and not os.path.isfile(resolve_path(name)):
-            _download(url, resolve_path(name), proxy)
-    ok = ensure_speakers(cfg, proxy, args.check)
-    if args.large or args.all or backend == "qwen3-asr-1.7b":
+        path = resolve_path(name)
+        if not args.check and not os.path.isfile(path):
+            _download(url, path, proxy)
+        ok = _report(ok, os.path.basename(name), path)
+    ok = ensure_speakers(cfg, proxy, args.check) and ok
+    engines = {backend}
+    if cfg.get("realtime", {}).get("enabled", True):
+        engines.add(realtime_backend(cfg))
+    if args.large or args.all or "qwen3-asr-1.7b" in engines:
         revision = "7278e1e70fe206f11671096ffdd38061171dd6e5"
         for name in QWEN_LARGE_FILES:
             path = os.path.join(resolve_path(QWEN_LARGE_DIR), name)
             if not args.check and not os.path.isfile(path):
                 _download(f"https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/{revision}/{name}", path, proxy)
             ok = _report(ok, name, path)
-    engines = {backend}
-    if cfg.get("realtime", {}).get("enabled", True):
-        engines.add(realtime_backend(cfg))
     if "qwen3-asr-0.6b" in engines or args.all:
         revision = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
         for name in QWEN_ASR_FILES:
@@ -226,8 +229,11 @@ def main() -> int:
 
     if ok:
         print("\n所需模型全部就绪。")
+        if args.large and backend != "qwen3-asr-1.7b":
+            print("启用 1.7B 精修：Settings → Speech & transcription → Post-meeting engine → Qwen3-ASR 1.7B")
         return 0
-    print("\n有模型缺失，运行 python setup_models.py 下载。")
+    flag = " --all" if args.all else " --large" if args.large else ""
+    print(f"\n有模型缺失，运行 python setup_models.py{flag} 下载。")
     return 1
 
 

@@ -80,7 +80,9 @@ function toast(msg, isErr) {
 async function api(path, body) {
   const opt = body === undefined
     ? { method: 'GET' }
-    : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+    : body instanceof File
+      ? { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body }
+      : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
   const r = await fetch(path, opt);
   let data = {};
   try { data = await r.json(); } catch (e) { /* not JSON */ }
@@ -136,6 +138,7 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 function speakerLabel(s) {
   const n = String(s ?? '');
   if (SPEAKER_LABEL[n]) return SPEAKER_LABEL[n];
+  if (n.endsWith('?')) return 'Unconfirmed speaker';
   if (n === '我') return 'Me';
   if (n === '主持人') return 'Host';
   const m = n.match(/^远端\s*(.*)$/);
@@ -249,7 +252,6 @@ const S = {
   utts: [],
   since: 0,
   base: Date.now(),
-  sideTab: 'copilot',
   onlyMarked: false,
   liveSearch: '',
   _uttRenderKey: '',
@@ -263,6 +265,7 @@ const S = {
   notesSearch: '',
   wikiJump: null,
   settings: null,
+  settingsDraft: {},
   setTab: 'ai',
   kbTab: 'ask',
   kbHits: [],
@@ -287,7 +290,7 @@ function stopSettingsProbe() {
 // =====================================================================
 // Navigation, breadcrumbs, chrome
 // =====================================================================
-const VIEWS = ['live', 'notes', 'history', 'kb', 'followups', 'settings'];
+const VIEWS = ['live', 'notes', 'history', 'kb', 'settings'];
 
 function showView(v, skipHash) {
   if (!VIEWS.includes(v)) v = 'live';
@@ -307,9 +310,17 @@ function showView(v, skipHash) {
   clearTimeout(S.wikiTimer);
   if (v === 'notes') loadNotes();
   if (v === 'history') loadHistory();
-  if (v === 'followups') refreshFollowups();
   if (v === 'settings') loadSettings();
-  if (v === 'kb') { $('#wikiSources').open = false; delete $('#wikiSourceList').dataset.loaded; loadWiki(); renderChatWelcome(); }
+  if (v === 'kb') {
+    const ks = $('#kbSearch');
+    if (ks && ks.hasAttribute('readonly')) ks.value = '';
+    const kq = $('#kbQuestion');
+    if (kq && kq.hasAttribute('readonly')) kq.value = '';
+    $('#wikiSources').open = false;
+    delete $('#wikiSourceList').dataset.loaded;
+    loadWiki();
+    renderChatWelcome();
+  }
   if (v === 'live') { startProbe(); renderHome(); } else stopProbe();
   renderChrome();
   renderRecent();
@@ -334,8 +345,7 @@ function renderChrome() {
   else if (S.view === 'notes') {
     crumbs.push(['Meetings', '#history']);
     crumbs.push([S.notesDetail && S.notesDetail.id === S.notesId ? displayTitle(S.notesDetail.title) : 'Meeting']);
-  } else if (S.view === 'followups') crumbs.push(['Action items']);
-  else if (S.view === 'kb') crumbs.push(['Knowledge']);
+  } else if (S.view === 'kb') crumbs.push(['Knowledge']);
   else if (S.view === 'settings') crumbs.push(['Settings']);
   $('#crumbs').innerHTML = crumbs.map(([label, href], i) => {
     const last = i === crumbs.length - 1;
@@ -367,9 +377,9 @@ function renderSystemCard() {
   const engineOk = models ? models.ready : false;
   const engineName = ENGINE_LABEL[S.realtimeBackend] || ENGINE_LABEL[S.asr.backend] || 'Local engine';
   $('#sysEngineDot').className = 'sdot ' + (models ? (engineOk ? 'ok' : 'warn') : '');
-  $('#sysEngine').textContent = models ? (engineOk ? `${engineName} ready` : 'Speech models missing') : 'Checking speech engine…';
+  $('#sysEngine').textContent = models ? (engineOk ? 'Speech models ready' : 'Speech models missing') : 'Checking speech engine…';
   $('#sysAiDot').className = 'sdot ' + (S.llm.enabled ? 'ok' : 'warn');
-  $('#sysAi').textContent = S.llm.enabled ? (S.llm.model || 'AI model connected') : 'AI model not configured';
+  $('#sysAi').textContent = S.llm.enabled ? 'AI model configured' : 'AI model not configured';
   $('#engineBadge').textContent = engineName;
 }
 
@@ -422,15 +432,6 @@ function renderReadiness() {
   $('#readinessList').innerHTML = items.map(([tone, title, text]) => `
     <li><span class="ck-ico ${tone}">${tone === 'ok' ? ICON.check : tone === 'warn' ? '<svg viewBox="0 0 24 24"><path d="M12 7v6M12 17h.01"/></svg>' : '<svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg>'}</span>
       <span class="ck-text"><b>${esc(title)}</b><span>${title === 'AI model' && tone === 'warn' ? text : esc(text)}</span></span></li>`).join('');
-}
-
-function followupTiming(i) {
-  const today = localDay();
-  if (!i.due) return ['', 'No date'];
-  if (i.state === 'closed') return ['', fmtDate(i.due)];
-  if (i.due < today) return ['err', 'Overdue · ' + fmtDate(i.due, { year: undefined })];
-  if (i.due === today) return ['warn', 'Due today'];
-  return ['', fmtDate(i.due, { year: undefined })];
 }
 
 async function loadKbMini() {
@@ -531,6 +532,9 @@ async function startMeeting() {
       review_topic: $('#startTopic').value.trim(),
     });
     S.live = res.state;
+    S.liveSearch = $('#liveSearch').value = '';
+    S.onlyMarked = false;
+    $('#btnFilterMarked').classList.remove('on');
     S.utts = []; S.since = 0; S._uttRenderKey = '';
     S.base = Date.now() - (S.live.elapsed || 0) * 1000;
     $('#startMsg').textContent = '';
@@ -563,7 +567,9 @@ function stopPolling() {
 
 async function pollState() {
   try {
-    const res = await api('/api/state?since=' + S.since);
+    const since = S.since, previousId = S.live?.id;
+    const res = await api('/api/state?since=' + since);
+    if (since !== S.since || previousId !== S.live?.id) return;
     if (!res.state) {
       if (S.live) { S.live = null; S.utts = []; S.since = 0; renderLive(); }
       return;
@@ -630,10 +636,9 @@ function renderRunning(st) {
   $('#liveWarnings').innerHTML = (st.warnings || []).map((w) =>
     `<div class="warn-bar">${ICON.warn}<span>${esc(w)}</span></div>`).join('');
 
-  renderSpeakers(st);
   renderTranscript(st);
   renderReview(st);
-  renderHighlights(st);
+  renderReferences(st);
 
   const dev = st.tracks && (st.tracks.sys || st.tracks.mic);
   $('#barDevice').textContent = dev ? dev.name : 'No audio source';
@@ -649,29 +654,6 @@ function renderRunning(st) {
     : '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>';
   $('#lblMicToggle').textContent = !hasMic ? 'No mic' : st.mic_muted ? 'Muted' : 'Mic on';
   $('#btnSubtitle').classList.toggle('on', S.subtitle !== false);
-  $('#btnRefreshInsights').disabled = !!st.insights_running || !S.utts.length;
-}
-
-function renderSpeakers(st) {
-  const speakers = st.speakers || [];
-  $('#spkCount').textContent = speakers.length;
-  const sorted = speakers.slice().sort((a, b) => b.seconds - a.seconds);
-  $('#talkBar').innerHTML = sorted.map((s) =>
-    `<i style="width:${s.percent}%;background:${esc(s.color)}" title="${esc(s.name)} ${s.percent}%"></i>`).join('');
-  $('#speakerList').innerHTML = speakers.map((sp) => {
-    const bars = Array.from({ length: 5 }, (_, i) => {
-      const h = Math.max(3, Math.round(sp.level * 12 * (0.4 + 0.6 * Math.abs(Math.sin(i * 1.7 + st.elapsed * 4)))));
-      return `<i style="height:${h}px"></i>`;
-    }).join('');
-    return `<div class="speaker-row ${sp.active ? 'active' : ''}">
-      ${speakerButton(sp.label, sp.name, sp.color)}
-      <div style="min-width:0">
-        <div class="spk-name">${esc(speakerLabel(sp.name))} ${sp.active ? `<span class="bars">${bars}</span>` : ''}</div>
-        <div class="spk-sub">${sp.active ? '<span class="speaking">Speaking</span>' : esc(sp.role === '主持人' ? 'Host' : (sp.role || 'Participant'))}</div>
-      </div>
-      <div class="spk-stat"><b>${sp.percent}%</b>${ms(sp.seconds)}</div>
-    </div>`;
-  }).join('') || emptyState('users', 'No speakers yet', 'Speakers appear as soon as someone talks.');
 }
 
 function liveSpeakerTurns() {
@@ -708,13 +690,13 @@ function renderTranscript(st) {
       const sp = spkByLabel[u.speaker] || { name: u.speaker, color: avatarColor(u.speaker) };
       const role = sp.role === '主持人' ? 'Host' : sp.role;
       return `<article class="turn ${u.marked ? 'marked' : ''}">
-        ${speakerButton(sp.label || u.speaker, sp.name, sp.color)}
+        ${avatar(sp.name, sp.color)}
         <div><header><strong>${esc(speakerLabel(sp.name))}</strong>${role ? `<span class="role">${esc(role)}</span>` : ''}
-          ${u.marked ? `<span class="mark-flag">${ICON.flag.replace('<svg', '<svg style="width:10px;height:10px"')}Highlight</span>` : ''}
+          ${u.marked ? `<span class="mark-flag">${ICON.flag.replace('<svg', '<svg style="width:10px;height:10px"')}Bookmark</span>` : ''}
           <time>${clockOf(u.t, S.base)}</time></header>
         <div class="utt-text">${esc(u.text)}</div></div></article>`;
     }).join('') || (S.liveSearch || S.onlyMarked
-      ? emptyState('search', 'Nothing matches', S.onlyMarked ? 'No highlights yet. Use “Highlight” to flag key moments.' : 'Try a different search term.')
+      ? emptyState('search', 'Nothing matches', S.onlyMarked ? 'No bookmarks yet. Use “Bookmark” to flag key moments.' : 'Try a different search term.')
       : emptyState('wave', st.realtime_ready ? 'Listening…' : 'Loading speech model…',
         st.realtime_ready ? 'The transcript appears here as people speak.' : 'This takes a few seconds on the first run.'));
     if (!follow) body.scrollTop = prevTop;
@@ -730,21 +712,59 @@ function renderTranscript(st) {
   if (follow) body.scrollTop = body.scrollHeight;
 }
 
-function renderHighlights(st) {
-  const ins = st.insights || {};
-  const points = ins.points || [], actions = ins.actions || [], issues = ins.issues || [];
-  const html = `
-    <div class="hl-section"><h4>${ICON.spark} Key points</h4>${points.length
-      ? points.map((p) => `<div class="hl-item"><span>${esc(p)}</span></div>`).join('')
-      : '<div class="hl-empty">Key points appear a few minutes into the meeting.</div>'}</div>
-    <div class="hl-section"><h4>${ICON.task} Action items</h4>${actions.length
-      ? actions.map((a) => `<div class="hl-item action"><span>${esc(a.task)}<small>${esc([a.owner, a.due].filter((x) => x && x !== '—').join(' · ') || 'Unassigned')}</small></span></div>`).join('')
-      : '<div class="hl-empty">No action items detected yet.</div>'}</div>
-    <div class="hl-section"><h4>${ICON.warn} Risks &amp; open questions</h4>${issues.length
-      ? issues.map((p) => `<div class="hl-item risk"><span>${esc(p)}</span></div>`).join('')
-      : '<div class="hl-empty">No risks raised yet.</div>'}</div>`;
-  const box = $('#aiLiveBody');
-  if (box._rendered !== html) { box.innerHTML = html; box._rendered = html; }
+function referenceCard(hit) {
+  const links = hit.sources.map(r => {
+    const position = r.paragraph ? 'Paragraph ' + r.paragraph : speakerLabel(r.speaker) + ' · ' + hms(r.start);
+    return `<button type="button" class="answer-source" data-id="${esc(r.id)}" data-start="${Number(r.start)}">
+      ${esc(displayTitle(r.title))} ↗<small>${esc(fmtDate(r.date))} · ${esc(position)}</small></button>`;
+  });
+  return `<article class="answer-card"><div class="q-label">${hit.kind === 'case' ? 'Previous finding' : 'Source excerpt'}</div>
+    <p>${esc(hit.text)}</p>${links[0]}${links.length > 1 ? `<details><summary>More sources (${links.length - 1})</summary>${links.slice(1).join('')}</details>` : ''}
+  </article>`;
+}
+
+let references;
+async function renderReferences(st, manual = false) {
+  const box = $('#liveReferences'), button = $('#refreshReferences');
+  const review = st.review || {};
+  const key = JSON.stringify([st.id, review.knowledge_scope, review.knowledge_revision]);
+  if (review.knowledge_mode === 'unavailable') {
+    references = null;
+    button.classList.add('hidden');
+    box.textContent = 'Knowledge settings unavailable. Check the knowledge base folder.';
+    return;
+  }
+  const off = review.knowledge_mode === 'off';
+  if (references?.key !== key) {
+    references = { key, count: 0, next: 0 };
+    button.classList.toggle('hidden', off);
+    button.disabled = !st.utterance_total;
+    box.innerHTML = off
+      ? '<p class="pane-status">Find related answers in past meetings and imported documents. Local indexing works without an AI model.</p><button type="button" class="btn secondary sm" id="enableIndex">Enable local index</button>'
+      : `<p class="pane-status">${review.auto ? 'Relevant excerpts and findings will appear as people speak.' : 'Auto-refresh is off. Select Refresh to check the latest discussion.'}</p>`;
+  }
+  const state = references;
+  if (off || state.busy || !st.recording) return;
+  button.disabled = !st.utterance_total;
+  if (!st.utterance_total || (!manual && (!review.auto || st.paused || st.utterance_total === state.count || Date.now() < state.next))) return;
+  state.busy = button.disabled = true;
+  state.next = Date.now() + 6000;
+  if (!state.count) box.innerHTML = '<p class="pane-status">Checking knowledge…</p>';
+  try {
+    const result = await api('/api/session/references', { session_id: st.id });
+    if (state !== references || S.live?.id !== st.id || !S.live.recording || result.scope !== review.knowledge_scope) return;
+    // A newer utterance will trigger the next lookup. Keep this result visible meanwhile.
+    state.count = result.count;
+    const html = result.hits.length ? result.hits.map(referenceCard).join('')
+      : '<p class="pane-status">No close match in the selected sources.</p>';
+    if (state.html !== html) { box.innerHTML = html; box.scrollTop = 0; state.html = html; }
+  } catch (e) {
+    if (state === references) {
+      box.textContent = 'Knowledge lookup unavailable. Select Refresh to try again.';
+      state.html = null;
+      state.count = st.utterance_total;
+    }
+  } finally { if (state === references) state.busy = button.disabled = false; }
 }
 
 function renderReview(st) {
@@ -753,16 +773,16 @@ function renderReview(st) {
   const topic = review.topic || '';
   const detected = !topic && st.insights && st.insights.detected_topic;
   $('#reviewTopicLabel').textContent = topic ? '· ' + topic : detected ? '· detected: ' + st.insights.detected_topic : '';
-  if (typeof showRelatedFollowups === 'function') showRelatedFollowups(st, topic);
   if (field.dataset.session !== st.id || field.dataset.applied !== topic) {
     field.value = topic; field.dataset.session = st.id; field.dataset.applied = topic;
   }
   const waiting = !S.utts.length ? 'Waiting for the first transcript segment.' : 'No follow-up questions right now.';
   const status = !st.review ? 'Restart the app to load the copilot.'
-    : !review.configured ? 'Connect an AI model in Settings → AI model to enable the copilot.'
+    : !review.configured ? 'Connect an AI model in Settings to suggest questions.'
     : review.error || (st.insights_running ? 'Thinking about what to ask next…'
       : review.auto ? 'Suggestions refresh as the conversation evolves.' : 'Auto-refresh is off — use Refresh to update.');
   $('#reviewStatus').textContent = status;
+  $('#reviewStatus').classList.toggle('err', !!(st.review && review.error));
   $('#btnReviewRefresh').disabled = !review.configured || !S.utts.length || st.insights_running;
   const ins = st.insights || {};
   for (const [id, questions, empty] of [
@@ -779,11 +799,11 @@ function renderReview(st) {
 
 function renderDone(st) {
   const p = st.post || {};
-  const steps = ['Saving the recording', 'Refining the transcript', 'Identifying speakers', 'Generating meeting notes'];
+  const steps = ['Saving the recording', 'Identifying speakers', 'Refining the transcript', 'Generating meeting notes'];
   const prog = String(p.progress || '').toLowerCase();
   let idx = 1;
   if (/sav/.test(prog)) idx = 0;
-  else if (/speaker|diariz/.test(prog)) idx = 2;
+  else if (/transcrib|refin/.test(prog)) idx = 2;
   else if (/note|summar|minutes/.test(prog)) idx = 3;
   if (p.done) idx = steps.length;
   $('#doneSteps').innerHTML = steps.map((s, i) => `
@@ -816,7 +836,7 @@ function manageVoices(meeting, live, selected) {
   if (!speakers.length) return toast('No speakers yet');
   const base = live ? '/api/session' : '/api/sessions/' + encodeURIComponent(meeting.id);
   openModal(`<h3>Identify speakers</h3>
-    <p class="modal-sub">Listen for one clear voice. Names apply to this meeting unless you save a voiceprint.</p>
+    <p class="modal-sub">Listen for one clear voice. Names apply to this meeting unless you save a voiceprint. Regenerate existing notes to update names.</p>
     <select id="voicePick" aria-label="Speaker">${speakers.map(s => `<option value="${esc(s.key)}">${esc(speakerLabel(s.name))} · ${ms(s.seconds)}</option>`).join('')}</select>
     <div id="voicePanel"></div>
     <div class="modal-foot"><button class="btn secondary" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>`);
@@ -1007,11 +1027,22 @@ function summaryHtml(d) {
     ? '<ul class="bullets">' + arr.map((x) => `<li><span>${esc(x)}</span></li>`).join('') + '</ul>'
     : `<div class="hl-empty">${empty}</div>`;
   const participants = (s.participants || []).filter((p) => (p.points || []).length);
+  const markers = d.markers || [];
+  const hasAudio = !!(d.audio && d.audio.length);
+  const markersCard = markers.length ? `<section class="card section-card">
+      <div class="sec-title">${ICON.flag} Highlighted moments <span class="count">${markers.length}</span></div>
+      <div class="marker-list">${markers.map((m) => {
+        const near = (d.utterances || []).find((u) => Math.abs(Number(u.start || 0) - Number(m.t || 0)) <= 8);
+        return `<button type="button" class="marker-chip" data-seek="${Number(m.t || 0)}" ${hasAudio ? 'title="Play from this moment"' : ''}>
+          ${ICON.flag}<time>${hms(m.t)}</time>${near ? `<span>${esc(near.text)}</span>` : ''}</button>`;
+      }).join('')}</div>
+    </section>` : '';
   return `
     <section class="card section-card">
       <div class="sec-title">${ICON.spark} Overview</div>
       <div class="overview">${esc(s.overview || 'No overview.')}</div>
     </section>
+    ${markersCard}
     <section class="card section-card">
       <div class="sec-title">${ICON.list} Key topics <span class="count">${(s.topics || []).length}</span></div>
       ${topics || '<div class="hl-empty">No topics.</div>'}
@@ -1071,8 +1102,7 @@ function slidesHtml(d) {
     { t: 'Decisions & risks', body: [...(s.decisions || []).map((x) => '✓ ' + x), ...(s.risks || []).map((x) => '! ' + x)].join('\n') || 'None' },
   ];
   return `<section class="card section-card">
-    <div class="sec-title">${ICON.ppt} Summary slides <span class="count">${slides.length}</span><span class="spacer"></span>
-      <button class="btn secondary sm" id="btnExportSlides">${ICON.down} Export as HTML</button></div>
+    <div class="sec-title">${ICON.ppt} Summary slides <span class="count">${slides.length}</span></div>
     ${slides.map((sl, i) => `<div class="slide-card"><div class="slide-no">Slide ${i + 1} of ${slides.length}</div>
       <h3>${esc(sl.t)}</h3>${sl.sub ? `<div class="slide-sub">${esc(sl.sub)}</div>` : ''}
       <div class="slide-body">${esc(sl.body || '')}</div></div>`).join('')}
@@ -1156,7 +1186,7 @@ function renderNotes() {
       </div>
       <div class="md-actions">
         <button class="btn secondary" id="btnNotesShare">${ICON.copy} Copy notes</button>
-        <button class="btn secondary" id="btnNotesExport">${ICON.down} Export ${ICON.chevDown}</button>
+        <button class="btn secondary" id="btnNotesExport" type="button" ${d.summary_md?.trim() || d.has_summary ? 'title="Download Markdown (.md)"' : 'disabled title="Generate notes first"'}>${ICON.down} Export</button>
         <button class="btn primary" id="btnAskMeeting">${ICON.chat} Ask AI</button>
         <button class="icon-btn bordered" id="btnNotesMore" title="More actions">${ICON.more}</button>
       </div>
@@ -1178,7 +1208,6 @@ function renderNotes() {
           <div class="action-list">
             <button class="action-row" data-act="email"><span class="ar-ico">${ICON.mail}</span><span>Draft recap email<small>Summary for stakeholders</small></span>${ICON.chev.replace('<svg', '<svg class="chev"')}</button>
             <button class="action-row" data-act="ask"><span class="ar-ico">${ICON.chat}</span><span>Ask about this meeting<small>Answers cite the transcript</small></span>${ICON.chev.replace('<svg', '<svg class="chev"')}</button>
-            <button class="action-row" data-act="follow"><span class="ar-ico">${ICON.task}</span><span>Add action item<small>Track it across meetings</small></span>${ICON.chev.replace('<svg', '<svg class="chev"')}</button>
             <button class="action-row" data-act="tasks"><span class="ar-ico">${ICON.copy}</span><span>Copy action items<small>CSV for your task tracker</small></span>${ICON.chev.replace('<svg', '<svg class="chev"')}</button>
           </div>
         </section>
@@ -1200,12 +1229,7 @@ function renderNotes() {
     await copyText(d.summary_md || JSON.stringify(d.summary || {}, null, 2));
     toast('Notes copied to clipboard');
   };
-  $('#btnNotesExport').onclick = (e) => openMenu(e.currentTarget, [
-    { label: 'Meeting notes (Markdown)', icon: 'doc', onClick: () => exportAs(d.id, 'md') },
-    { label: 'Summary slides (HTML)', icon: 'ppt', onClick: () => exportAs(d.id, 'slides') },
-    { label: 'Transcript (plain text)', icon: 'list', onClick: () => exportAs(d.id, 'txt') },
-    { label: 'All data (JSON)', icon: 'hash', onClick: () => exportAs(d.id, 'json') },
-  ]);
+  $('#btnNotesExport').onclick = () => exportAs(d.id);
   $('#btnAskMeeting').onclick = () => openAskModal(d);
   $('#btnNotesMore').onclick = (e) => openMenu(e.currentTarget, [
     { label: 'Edit notes', icon: 'edit', onClick: openEditSummary, disabled: !d.summary },
@@ -1221,9 +1245,16 @@ function renderNotes() {
   if ($('#retryNotes')) $('#retryNotes').onclick = () => regenerate(d);
   const er = $('#emptyRegen'); if (er) er.onclick = () => regenerate(d);
   const csv = $('#btnCopyCsv'); if (csv) csv.onclick = () => notesAction('tasks', d);
-  const sl = $('#btnExportSlides'); if (sl) sl.onclick = () => exportAs(d.id, 'slides');
-  $$('.speaker-list [data-voice]').filter(b => !b.closest('#speakerList')).forEach(b => {
+  $$('.speaker-list [data-voice]').forEach(b => {
     b.onclick = () => manageVoices(d, false, b.dataset.voice);
+  });
+  $$('.marker-chip[data-seek]').forEach((chip) => {
+    chip.onclick = () => {
+      const audio = $('#notesAudio');
+      if (!audio) return;
+      audio.currentTime = Number(chip.dataset.seek || 0);
+      audio.play().catch(() => {});
+    };
   });
   const hs = $('#btnHistSpk'); if (hs) hs.onclick = () => manageVoices(d, false);
   const od = $('#btnOpenDir'); if (od) od.onclick = () => openFolder(d);
@@ -1263,7 +1294,14 @@ function renderNotes() {
   }
 }
 
-function exportAs(id, fmt) { window.open(`/api/sessions/${encodeURIComponent(id)}/export?format=${fmt}`, '_blank'); }
+function exportAs(id) {
+  const a = document.createElement('a');
+  a.href = `/api/sessions/${encodeURIComponent(id)}/export?format=md`;
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
 function openFolder(d) { api(`/api/sessions/${encodeURIComponent(d.id)}/open-folder`, {}).catch((e) => toast(e.message, true)); }
 
 function watchJob(id) {
@@ -1350,7 +1388,6 @@ async function deleteMeeting(d) {
 }
 
 function notesAction(act, d) {
-  if (act === 'follow') { followupForm(null, d); return; }
   if (act === 'ask') { openAskModal(d); return; }
   if (act === 'tasks') {
     const rows = (d.summary && d.summary.actions) || [];
@@ -1511,22 +1548,22 @@ async function openTrashModal() {
 
 function openImportModal() {
   openModal(`<h3>Import audio</h3>
-    <p class="modal-sub">WAV files are transcribed directly. MP3, M4A and OGG are converted automatically when ffmpeg is installed.</p>
-    <div class="field"><span class="field-label">Audio file</span><input id="impFile" type="file" accept=".wav,.mp3,.m4a,.ogg,audio/*" /></div>
+    <p class="modal-sub">16-bit WAV, MP3, M4A or OGG · up to 4 GiB. Formats other than WAV require FFmpeg. Transcribed meetings are included when knowledge indexing is enabled.</p>
+    <div class="field"><span class="field-label">Audio file</span><input id="impFile" type="file" accept=".wav,.mp3,.m4a,.ogg" /></div>
     <div class="field"><span class="field-label">Meeting title <em>defaults to the file name</em></span><input id="impTitle" type="text" placeholder="e.g. Project retrospective" /></div>
-    <label class="check"><input type="checkbox" id="impAutoProcess" checked /> Transcribe and generate notes right away</label>
+    <label class="check"><input type="checkbox" id="impAutoProcess" checked /> Transcribe now and generate notes if enabled</label>
     <div class="modal-foot"><button class="btn secondary" id="mCancel">Cancel</button><button class="btn primary" id="mOk">${ICON.upload} Import</button></div>`);
   $('#mCancel').onclick = closeModal;
   $('#mOk').onclick = async () => {
     const f = $('#impFile').files && $('#impFile').files[0];
     if (!f) return toast('Choose an audio file first', true);
+    if (!f.size || f.size > 4 * 1024 ** 3) return toast('Choose a non-empty file up to 4 GiB', true);
     const btn = $('#mOk');
     btn.disabled = true; btn.textContent = 'Importing…';
     try {
       const process = $('#impAutoProcess').checked;
-      const r = await api('/api/sessions/import', {
-        title: $('#impTitle').value.trim(), filename: f.name, content_base64: await readFileAsBase64(f), process,
-      });
+      const query = new URLSearchParams({ title: $('#impTitle').value.trim(), filename: f.name, process: process ? '1' : '0' });
+      const r = await api('/api/sessions/import?' + query, f);
       closeModal();
       toast(process ? 'Imported — transcribing in the background…' : 'Audio imported');
       await refreshSessions();
@@ -1572,7 +1609,7 @@ async function loadWiki() {
     if (progress) {
       const enabled = w.mode === 'learn';
       $('#wikiLearnState').textContent = enabled
-        ? [progress.state, `${progress.completed} of ${progress.total} sources`, progress.model].filter(Boolean).join(' · ')
+        ? [progress.state, `${progress.completed} of ${progress.total} sources`].filter(Boolean).join(' · ')
         : `${progress.state}. Switch to Auto-summarize to extract knowledge.`;
       for (const button of $$('#wikiLearnKinds button')) {
         const kind = button.dataset.kind;
@@ -1582,7 +1619,10 @@ async function loadWiki() {
       }
       $('#wikiLearnTime').textContent = progress.last_success
         ? 'Last summarized ' + new Date(progress.last_success * 1000).toLocaleString('en-US')
-        : enabled ? 'No successful summaries for the current scope and model yet.' : '';
+        : enabled ? 'No summaries generated for the selected sources yet.' : '';
+      if (enabled && w.meetings && progress.completed && !progress.counts.person) {
+        $('#wikiLearnTime').textContent += ' · To attribute approaches, identify speakers in Meetings → Speakers. Only supported observations are saved.';
+      }
     }
     if (w.mode !== 'off') S.wikiTimer = setTimeout(loadWiki, 4000);
   } catch (e) { toast(e.message, true); }
@@ -1639,7 +1679,7 @@ async function kbAsk() {
   try {
     const r = await api('/api/kb/ask', { question: q, history: hist, scope });
     aEl.classList.remove('thinking');
-    if ((S.wikiStatus && S.wikiStatus.scope) !== r.scope) { aEl.textContent = 'The knowledge scope changed — please ask again.'; return; }
+    if ((S.wikiStatus && S.wikiStatus.scope) !== r.scope) { aEl.textContent = 'The knowledge scope changed — please ask again.'; clearTimeout(S.wikiTimer); loadWiki(); return; }
     aEl.textContent = r.text;
     S.kbHistory.push({ role: 'user', content: q }, { role: 'assistant', content: r.text });
   } catch (e) {
@@ -1665,11 +1705,76 @@ async function loadSettings() {
     const r = await api('/api/settings');
     if (S.view !== 'settings') return;
     S.settings = r.settings;
+    S.settingsDraft = {};
     const d = await api('/api/devices').catch(() => ({ loopbacks: [], mics: [] }));
     if (S.view !== 'settings') return;
     S.devices = { loopbacks: d.loopbacks, mics: d.mics, default_sys: d.default_sys, default_mic: d.default_mic };
     renderSettings();
   } catch (e) { toast(e.message, true); }
+}
+
+function mergePatch(dst, src) {
+  for (const [k, v] of Object.entries(src || {})) {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      dst[k] = Object.assign({}, dst[k] || {}, v);
+    } else if (v !== undefined) {
+      dst[k] = v;
+    }
+  }
+  return dst;
+}
+
+function collectTabPatch() {
+  const patch = {};
+  const val = (id) => { const e = $('#' + id); return e ? e.value : undefined; };
+  const chk = (id) => { const e = $('#' + id); return e ? e.checked : undefined; };
+  if ($('#sModel') && S.settings) {
+    patch.llm = {
+      ...llmDraft(), note_chars: Number(val('sNoteChars')), custom_prompt: val('sCustom'),
+      live_insights: chk('sLiveIns'), auto_actions: chk('sAutoActions'),
+      auto_issues: chk('sAutoIssues'), correct_terms: chk('sCorrect'),
+    };
+  }
+  if ($('#sBackend')) {
+    patch.asr = { backend: val('sBackend'), language: val('sLang'), cpu_threads: Number(val('sThreads')) };
+    patch.asr.cloud_refine = val('sRefinement') === 'gpt';
+    if (patch.asr.cloud_refine && val('sTranscriptionKey')) patch.asr.session_key = val('sTranscriptionKey');
+    patch.realtime = { enabled: chk('sRealtime'), backend: val('sLiveBackend'), max_segment_seconds: Number(val('sMaxSeg')) };
+    patch.audio = { sample_rate: Number(val('sRate')) };
+    patch.hotwords = (S.hotwords || []).slice();
+    if (val('sSysDev')) { S.devices.default_sys = val('sSysDev'); localStorage.setItem('dev_sys', val('sSysDev')); }
+    if (val('sMicDev')) { S.devices.default_mic = val('sMicDev'); localStorage.setItem('dev_mic', val('sMicDev')); }
+  }
+  if ($('#sMicLabel')) {
+    patch.speakers = { mic_label: val('sMicLabel'), remote_prefix: val('sRemotePrefix') };
+    patch.realtime = Object.assign(patch.realtime || {}, { speaker_threshold: Number(val('sSpkThr')) });
+    patch.diarization = { recognize_profiles: chk('sProfiles'), community: chk('sCommunity'), diarize_mic: chk('sDiarMic') };
+  }
+  if ($('#sFont')) {
+    patch.ui = { subtitle: chk('sSubtitle'), font_size: Number(val('sFont')), auto_summary: chk('sAutoSum') };
+    patch.llm = { detail: ['concise', 'standard', 'detailed'][Number(val('sDetail'))], output_language: val('sOutLang') };
+    patch.audio = { output_dir: val('sOutDir') };
+  }
+  return patch;
+}
+
+function stashSettingsTab() {
+  if (!S.settings) return;
+  const cur = collectTabPatch();
+  mergePatch(S.settingsDraft, cur);
+  if (cur.llm) {
+    Object.assign(S.settings.llm, cur.llm);
+    const pv = cur.llm.provider && S.settings.llm.providers && S.settings.llm.providers[cur.llm.provider];
+    if (pv) {
+      if (cur.llm.model !== undefined) pv.model = cur.llm.model;
+      if (cur.llm.base_url !== undefined) pv.base_url = cur.llm.base_url;
+      if (cur.llm.proxy !== undefined) pv.proxy = cur.llm.proxy;
+    }
+  }
+  for (const sec of ['asr', 'realtime', 'audio', 'speakers', 'diarization', 'ui']) {
+    if (cur[sec]) Object.assign(S.settings[sec] || (S.settings[sec] = {}), cur[sec]);
+  }
+  if (cur.hotwords) S.settings.hotwords = cur.hotwords.slice();
 }
 
 const sw = (id, on) => `<label class="switch"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}><span></span></label>`;
@@ -1732,6 +1837,7 @@ function renderSettings() {
   nav.onclick = (e) => {
     const b = e.target.closest('[data-stab]');
     if (!b || S.setTab === b.dataset.stab) return;
+    stashSettingsTab();
     S.setTab = b.dataset.stab;
     renderSettings();
   };
@@ -1748,13 +1854,17 @@ function renderSettings() {
           `<button type="button" class="provider" data-pv="${esc(id)}"><span class="pv-ico">${esc(initials(p.label))}</span><span>${esc(p.label)}</span></button>`).join('')}</div>
         <select id="sProvider" class="hidden">${providers.map(([id, p]) => opt(id, p.label, st.llm.provider)).join('')}</select></div>`, { top: true, cls: 'stack' }) +
       srow('Gateway URL', 'OpenAI-compatible endpoint.', '<input id="sBaseUrl" class="input" placeholder="https://gateway.example.com/v1"/>', { id: 'sGatewayRow', for: 'sBaseUrl' }) +
-      srow('Model', 'The model ID from your provider.', '<input id="sModel" class="input" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. gpt-4.1-mini"/>', { for: 'sModel' }) +
-      srow('API key', '<span id="sKeyTarget"></span>', '<input id="sApiKey" class="input" type="password" autocomplete="off"/>', { for: 'sApiKey' }) +
+      srow('Model', 'Use the API model ID from your provider, or load available IDs.', `<div style="width:100%;max-width:440px">
+        <div class="inline-form"><input id="sModel" class="input" type="text" list="sModelList" name="llm_model_id" autocomplete="off" spellcheck="false" placeholder="e.g. deepseek-flash or gpt-4.1-mini"/>
+          <button class="btn secondary sm" id="btnFetchModels" type="button" title="Fetch supported model IDs from provider">Load models</button></div>
+        <datalist id="sModelList"></datalist>
+        <div class="model-chips" id="sModelChips"></div></div>`, { top: true, for: 'sModel' }) +
+      srow('API key', '<span id="sKeyTarget"></span>', '<input id="sApiKey" class="input" type="password" name="llm_token_secret" autocomplete="off" spellcheck="false"/>', { for: 'sApiKey' }) +
       srow('Notes batch size', 'Transcript characters per request. Use smaller batches for short-context models.', `<input type="number" class="input" id="sNoteChars" min="512" max="24000" value="${esc(st.llm.note_chars || 3200)}"/>`) +
       srow('Network proxy', 'Only if your network requires one.', '<input id="sProxy" class="input" placeholder="http://host:3128"/>', { id: 'sProxyRow', for: 'sProxy' }) +
-      srow('Connection', '', `<button class="btn secondary sm" id="btnTestLLM" type="button">${ICON.bolt} Test connection</button><span class="test-state" id="llmState" role="status"></span>`)) +
+      srow('Connection', 'Tests question generation with a short example.', `<button class="btn secondary sm" id="btnTestLLM" type="button">${ICON.bolt} Test connection</button><span class="test-state" id="llmState" role="status"></span>`)) +
       panel('Meeting assistant', 'Control what the AI does during and after meetings.',
-        srow('Live highlights & copilot', 'Sends recent transcript text to this model during meetings.', sw('sLiveIns', st.llm.live_insights), { end: true, for: 'sLiveIns' }) +
+        srow('Live copilot questions', 'Sends recent transcript text to suggest follow-up questions during meetings.', sw('sLiveIns', st.llm.live_insights), { end: true, for: 'sLiveIns' }) +
         srow('Extract action items', 'Identify tasks, owners and due dates.', sw('sAutoActions', st.llm.auto_actions), { end: true, for: 'sAutoActions' }) +
         srow('Flag risks & issues', 'Surface open questions and risks.', sw('sAutoIssues', st.llm.auto_issues), { end: true, for: 'sAutoIssues' }) +
         srow('Hot-word correction', 'Use AI to fix homophones based on your hot-word list.', sw('sCorrect', st.llm.correct_terms), { end: true, for: 'sCorrect' }) +
@@ -1769,21 +1879,51 @@ function renderSettings() {
       $('#sBaseUrl').value = p.base_url;
       $('#sProxy').value = p.proxy;
       $('#sProxy').placeholder = p.has_proxy && !p.proxy ? 'Configured — leave blank to keep' : 'http://host:3128';
-      $('#sApiKey').value = '';
+      const draft = S.settingsDraft.llm;
+      $('#sApiKey').value = draft?.provider === provider.value && draft.base_url === p.base_url ? draft.api_key || '' : '';
       let host = '';
       try { host = new URL(p.base_url).hostname; } catch (e) { /* custom */ }
       $('#sKeyTarget').textContent = provider.value === 'custom' ? 'Provided by your gateway administrator.' : host ? `Official endpoint · ${host}` : '';
       $('#sApiKey').placeholder = p.has_key ? 'Configured — leave blank to keep' : 'Paste the API key for this provider';
       model.value = p.model || '';
+      $('#sModelList').innerHTML = '';
+      $('#sModelChips').innerHTML = '';
       message.textContent = ''; message.className = 'test-state';
       revision++;
     };
     provider.value = st.llm.provider;
     selectProvider();
-    $$('#providerGrid .provider').forEach((b) => (b.onclick = () => { provider.value = b.dataset.pv; selectProvider(); }));
+    $$('#providerGrid .provider').forEach((b) => (b.onclick = () => { if (provider.value !== b.dataset.pv) { provider.value = b.dataset.pv; selectProvider(); } }));
     for (const input of [model, $('#sApiKey'), $('#sBaseUrl'), $('#sProxy')]) {
-      input.addEventListener('input', () => { revision++; message.textContent = ''; });
+      input.addEventListener('input', () => {
+        revision++;
+        if (input.id === 'sBaseUrl') {
+          $('#sApiKey').value = '';
+          $('#sModelList').innerHTML = $('#sModelChips').innerHTML = '';
+        }
+        message.textContent = '';
+        $$('#sModelChips .model-chip').forEach((c) => c.classList.toggle('active', c.dataset.m === model.value.trim()));
+      });
     }
+    $('#btnFetchModels').onclick = async () => {
+      const btn = $('#btnFetchModels'), ticket = revision;
+      btn.disabled = true; btn.textContent = 'Loading…';
+      try {
+        const r = await api('/api/llm/models', llmDraft());
+        if (!btn.isConnected || ticket !== revision) return;
+        const ids = (r.models || []).slice(0, 24);
+        $('#sModelList').innerHTML = ids.map((id) => `<option value="${esc(id)}"></option>`).join('');
+        $('#sModelChips').innerHTML = ids.map((id) =>
+          `<button type="button" class="model-chip ${id === model.value.trim() ? 'active' : ''}" data-m="${esc(id)}">${esc(id)}</button>`).join('');
+        $$('#sModelChips .model-chip').forEach((c) => (c.onclick = () => {
+          model.value = c.dataset.m;
+          revision++; message.textContent = '';
+          $$('#sModelChips .model-chip').forEach((x) => x.classList.toggle('active', x === c));
+        }));
+        if (!ids.length) toast('Provider returned an empty model list');
+      } catch (e) { if (btn.isConnected && ticket === revision) toast(e.message, true); }
+      finally { btn.disabled = false; btn.textContent = 'Load models'; }
+    };
     $('#btnTestLLM').onclick = async () => {
       if (!model.value.trim()) { message.textContent = 'Enter a model name first'; message.className = 'test-state err'; model.focus(); return; }
       const ticket = ++revision;
@@ -1791,7 +1931,7 @@ function renderSettings() {
       try {
         const r = await api('/api/llm/test', llmDraft());
         if (ticket !== revision) return;
-        message.textContent = `Connected · ${r.seconds}s`; message.className = 'test-state ok';
+        message.textContent = `Questions OK · ${r.seconds}s`; message.className = 'test-state ok';
       } catch (e) { if (ticket === revision) { message.textContent = e.message; message.className = 'test-state err'; } }
     };
   } else if (S.setTab === 'voice') {
@@ -1817,7 +1957,7 @@ function renderSettings() {
         srow('Cloud refinement', 'GPT Transcribe sends speech segments to OpenAI after the meeting (billed per use). The local transcript is kept if it fails.', `<select id="sRefinement" class="input">
           <option value="local">Local models only</option>
           <option value="gpt" ${st.asr.cloud_refine === undefined ? 'disabled' : ''} ${st.asr.cloud_refine ? 'selected' : ''}>GPT Transcribe (${st.asr.cloud_refine === undefined ? 'restart required' : 'cloud'})</option></select>`, { top: true, for: 'sRefinement' }) +
-        srow('OpenAI API key', 'Kept for this session only. For permanent use set OPENAI_API_KEY.', `<input type="password" class="input" autocomplete="off" id="sTranscriptionKey" placeholder="${st.asr.has_transcription_key ? 'Configured — leave blank to keep' : 'sk-…'}">`, { id: 'transcriptionKeyRow', cls: st.asr.cloud_refine ? '' : 'hidden', for: 'sTranscriptionKey' }) +
+        srow('OpenAI API key', 'Kept for this session only. For permanent use set OPENAI_API_KEY.', `<input type="password" class="input" name="asr_token_secret" autocomplete="off" spellcheck="false" id="sTranscriptionKey" placeholder="${st.asr.has_transcription_key ? 'Configured — leave blank to keep' : 'sk-…'}">`, { id: 'transcriptionKeyRow', cls: st.asr.cloud_refine ? '' : 'hidden', for: 'sTranscriptionKey' }) +
         srow('Hot words', 'Product names, jargon and people. Used by Qwen live recognition and AI correction.', `<div style="width:100%;max-width:520px">
           <div class="hotwords-box" id="hwBox"></div>
           <div class="inline-form" style="margin-top:8px"><input id="hwInput" class="input sm" placeholder="Type a word and press Enter"/><button class="btn secondary sm" id="hwAdd" type="button">Add</button></div></div>`, { top: true })) +
@@ -1873,7 +2013,7 @@ function renderSettings() {
     probeMic();
     $('#sMicDev').onchange = probeMic;
   } else if (S.setTab === 'speakers') {
-    main.innerHTML = panel('Speaker identification', 'Remote speakers are separated by voiceprint. Your microphone gets a fixed name.',
+    main.innerHTML = panel('Speaker identification', 'Remote voices are separated automatically. Enable microphone separation for shared meeting rooms.',
       srow('Your name', 'Shown for the microphone track.', `<input id="sMicLabel" class="input" value="${esc(st.speakers.mic_label)}"/>`, { for: 'sMicLabel' }) +
       srow('Remote speaker prefix', 'Remote speakers are named prefix A, prefix B, …', `<input id="sRemotePrefix" class="input" value="${esc(st.speakers.remote_prefix)}"/>`, { for: 'sRemotePrefix' }) +
       srow('Separation threshold', 'Higher values split voices into more speakers.', `<div class="range-row"><span>Loose</span>
@@ -1909,7 +2049,7 @@ function renderSettings() {
   } else if (S.setTab === 'privacy') {
     main.innerHTML = panel('Data & privacy', 'Recordings and live captions stay on this device.',
       srow('Speech processing', '', `<span class="badge ${st.asr.cloud_refine ? 'warn' : 'ok'}">${st.asr.cloud_refine ? 'Local live recognition · OpenAI refinement' : 'Local recognition & speaker separation'}</span>`) +
-      srow('Text processing', 'Notes and live highlights send transcript text to this endpoint.', `<span class="mono sm" style="overflow-wrap:anywhere">${esc(st.llm.base_url || 'Not configured')}</span>`, { top: true }) +
+      srow('Text processing', 'Notes and live questions send transcript text to this endpoint.', `<span class="mono sm" style="overflow-wrap:anywhere">${esc(st.llm.base_url || 'Not configured')}</span>`, { top: true }) +
       srow('Recordings folder', '', `<span class="mono sm" style="overflow-wrap:anywhere">${esc(st.info.output_dir_abs)}</span>`, { top: true }) +
       srow('Stored meetings', 'Deleted meetings go to recordings/.trash.', `<span>${st.info.session_count} meetings · ${st.info.trash_count || 0} in trash</span>`)) +
       panel('About', '',
@@ -1934,43 +2074,17 @@ function llmDraft() {
 }
 
 async function saveSettings(silent) {
-  const patch = {};
-  const val = (id) => { const e = $('#' + id); return e ? e.value : undefined; };
-  const chk = (id) => { const e = $('#' + id); return e ? e.checked : undefined; };
-  if ($('#sModel')) {
-    patch.llm = {
-      ...llmDraft(), note_chars: Number(val('sNoteChars')), custom_prompt: val('sCustom'),
-      live_insights: chk('sLiveIns'), auto_actions: chk('sAutoActions'),
-      auto_issues: chk('sAutoIssues'), correct_terms: chk('sCorrect'),
-    };
-  }
-  if ($('#sBackend')) {
-    patch.asr = { backend: val('sBackend'), language: val('sLang'), cpu_threads: Number(val('sThreads')) };
-    patch.asr.cloud_refine = val('sRefinement') === 'gpt';
-    if (patch.asr.cloud_refine && val('sTranscriptionKey')) patch.asr.session_key = val('sTranscriptionKey');
-    patch.realtime = { enabled: chk('sRealtime'), backend: val('sLiveBackend'), max_segment_seconds: Number(val('sMaxSeg')) };
-    patch.audio = { sample_rate: Number(val('sRate')) };
-    patch.hotwords = S.hotwords || [];
-    if (val('sSysDev')) { S.devices.default_sys = val('sSysDev'); localStorage.setItem('dev_sys', val('sSysDev')); }
-    if (val('sMicDev')) { S.devices.default_mic = val('sMicDev'); localStorage.setItem('dev_mic', val('sMicDev')); }
-  }
-  if ($('#sMicLabel')) {
-    patch.speakers = { mic_label: val('sMicLabel'), remote_prefix: val('sRemotePrefix') };
-    patch.realtime = Object.assign(patch.realtime || {}, { speaker_threshold: Number(val('sSpkThr')) });
-    patch.diarization = { recognize_profiles: chk('sProfiles'), community: chk('sCommunity'), diarize_mic: chk('sDiarMic') };
-  }
-  if ($('#sFont')) {
-    patch.ui = { subtitle: chk('sSubtitle'), font_size: Number(val('sFont')), auto_summary: chk('sAutoSum') };
-    patch.llm = { detail: ['concise', 'standard', 'detailed'][Number(val('sDetail'))], output_language: val('sOutLang') };
-    patch.audio = { output_dir: val('sOutDir') };
-  }
+  const patch = mergePatch(mergePatch({}, S.settingsDraft), collectTabPatch());
   try {
     const r = await api('/api/settings', { settings: patch });
     S.settings = r.settings;
+    S.settingsDraft = {};
     S.ui = r.settings.ui || S.ui;
     S.asr = r.settings.asr || S.asr;
     S.realtimeBackend = (r.settings.realtime && r.settings.realtime.backend) || S.realtimeBackend;
     S.llm = { enabled: !!r.settings.llm.enabled, model: r.settings.llm.model, live_insights: r.settings.llm.live_insights };
+    if (patch.realtime?.enabled !== undefined) $('#optRealtime').checked = r.settings.realtime.enabled;
+    if (patch.llm?.live_insights !== undefined) $('#optInsights').checked = S.llm.live_insights;
     S.subtitle = S.ui.subtitle !== false;
     document.body.classList.toggle('no-subtitle', !S.subtitle);
     if (r.settings.info && r.settings.info.models) { S.models = r.settings.info.models; renderModelBanner(); }
@@ -2036,16 +2150,14 @@ function openPalette() {
   const nav = [
     { group: 'Actions', label: 'New meeting', icon: 'mic', hint: 'N', run: goNewMeeting },
     { group: 'Actions', label: 'Import audio', icon: 'upload', run: openImportModal },
-    { group: 'Actions', label: 'New action item', icon: 'plus', run: () => followupForm(null) },
-    { group: 'Actions', label: 'Upload documents to Knowledge', icon: 'book', run: () => { showView('kb'); $('#wikiFiles').click(); } },
+    { group: 'Actions', label: 'Upload documents to Knowledge', icon: 'book', run: () => { showView('kb'); if (typeof openUploadModal === 'function') openUploadModal(); else $('#wikiFiles').click(); } },
     { group: 'Navigate', label: 'Home', icon: 'home', run: () => showView('live') },
     { group: 'Navigate', label: 'Meetings', icon: 'cal', run: () => showView('history') },
-    { group: 'Navigate', label: 'Action items', icon: 'task', run: () => showView('followups') },
     { group: 'Navigate', label: 'Knowledge', icon: 'book', run: () => showView('kb') },
     { group: 'Navigate', label: 'Settings', icon: 'gear', run: () => showView('settings') },
   ];
   $('#modalRoot').innerHTML = `<div class="modal-mask palette-mask"><div class="palette" role="dialog" aria-label="Command palette">
-    <div class="palette-input">${ICON.search}<input id="palInput" placeholder="Search meetings, action items and commands…" autocomplete="off"/><kbd>Esc</kbd></div>
+    <div class="palette-input">${ICON.search}<input id="palInput" placeholder="Search meetings and commands…" autocomplete="off"/><kbd>Esc</kbd></div>
     <div class="palette-list" id="palList"></div>
     <div class="palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> to navigate</span><span><kbd>Enter</kbd> to open</span><span><kbd>Esc</kbd> to close</span></div>
   </div></div>`;
@@ -2055,10 +2167,8 @@ function openPalette() {
     const q = $('#palInput').value.trim().toLowerCase();
     const meetings = (S.sessions || []).filter((s) => !q || s.title.toLowerCase().includes(q) || (s.preview || '').toLowerCase().includes(q))
       .slice(0, q ? 8 : 5).map((s) => ({ group: 'Meetings', label: displayTitle(s.title), icon: 'wave', hint: fmtDate(s.started_at), run: () => openMeeting(s.id) }));
-    const fu = (typeof trackedItems !== 'undefined' ? trackedItems : []).filter((i) => i.state !== 'closed' && q && i.title.toLowerCase().includes(q))
-      .slice(0, 5).map((i) => ({ group: 'Action items', label: i.title, icon: 'task', hint: i.owner || '', run: () => followupForm(i) }));
     const cmds = nav.filter((n) => !q || n.label.toLowerCase().includes(q));
-    items = q ? [...meetings, ...fu, ...cmds] : [...cmds, ...meetings];
+    items = q ? [...meetings, ...cmds] : [...cmds, ...meetings];
     sel = Math.min(sel, Math.max(0, items.length - 1));
     let group = null;
     $('#palList').innerHTML = items.map((it, i) => {
@@ -2096,9 +2206,9 @@ function showHelp() {
     <div class="help-grid">
       <ol class="help-steps">
         <li><span><b>Check your audio.</b> On Home, make sure the microphone and system-audio level bars move.</span></li>
-        <li><span><b>Start recording.</b> Speakers, live captions and AI highlights appear as people talk. Use <b>Highlight</b> for key moments.</span></li>
+        <li><span><b>Start recording.</b> Live captions, suggested questions and answers from your knowledge base appear side by side. Use <b>Bookmark</b> for key moments.</span></li>
         <li><span><b>End the meeting.</b> The recording is refined (recognition + speaker separation) and notes are generated.</span></li>
-        <li><span><b>Follow up.</b> Open the meeting to edit notes, export, draft a recap email or track action items.</span></li>
+        <li><span><b>Follow up.</b> Open the meeting in <b>Meetings</b> to review action items, identify speakers, export Markdown or draft a recap email.</span></li>
       </ol>
       <div>
         <div class="q-label" style="margin-bottom:10px">Keyboard shortcuts</div>
@@ -2166,11 +2276,25 @@ async function init() {
   }
   $('#btnReviewRefresh').onclick = () => requestReview();
   $('#reviewScopeForm').onsubmit = (e) => { e.preventDefault(); if (S.live) requestReview($('#reviewScope').value.trim()); };
-  $$('#sideTabs .seg').forEach((t) => (t.onclick = () => {
-    S.sideTab = t.dataset.side;
-    $$('#sideTabs .seg').forEach((x) => x.classList.toggle('active', x === t));
-    $$('.side-body').forEach((p) => p.classList.toggle('hidden', p.dataset.pane !== S.sideTab));
-  }));
+  $('#refreshReferences').onclick = () => renderReferences(S.live, true);
+  $('#liveReferences').onclick = async e => {
+    if (e.target.id === 'enableIndex') {
+      e.target.disabled = true;
+      try { await api('/api/wiki/mode', { mode: 'local' }); }
+      catch (err) { e.target.disabled = false; toast(err.message, true); }
+      return;
+    }
+    const source = e.target.closest('.answer-source');
+    if (!source) return;
+    const { id, start } = source.dataset;
+    if (id.startsWith('material-')) readMaterial(id);
+    else openMeeting(id, { tab: 'transcript', jump: { id, start: Number(start) } });
+  };
+  $$('#liveSwitch .seg').forEach(t => t.onclick = () => {
+    $('.live-grid').dataset.column = t.dataset.column;
+    $$('#liveSwitch .seg').forEach(b => b.classList.toggle('active', b === t));
+    if (t.dataset.column === 'transcript') $('#transcriptBody').scrollTop = $('#transcriptBody').scrollHeight;
+  });
 
   $('#btnStop').onclick = async () => {
     if (!S.live) return;
@@ -2185,16 +2309,17 @@ async function init() {
     catch (e) { toast(e.message, true); }
   };
   $('#btnMark').onclick = async () => {
-    try { await api('/api/session/mark', { label: 'Highlight' }); toast('Moment highlighted'); pollState(); }
+    try {
+      const meeting = S.live?.id;
+      const { marker } = await api('/api/session/mark', { label: 'Bookmark' });
+      if (meeting !== S.live?.id) return;
+      const turn = S.utts.findLast(u => u.t <= marker.t);
+      if (turn) turn.marked = true;
+      toast('Moment bookmarked');
+      renderLive();
+    }
     catch (e) { toast(e.message, true); }
   };
-  $('#btnSpkManage').onclick = () => manageVoices(S.live, true);
-  for (const root of [$('#speakerList'), $('#transcriptBody')]) {
-    root.addEventListener('click', e => {
-      const button = e.target.closest('[data-voice]');
-      if (button) manageVoices(S.live, true, button.dataset.voice);
-    });
-  }
   $('#btnSubtitle').onclick = () => {
     S.subtitle = S.subtitle === false;
     $('#btnSubtitle').classList.toggle('on', S.subtitle);
@@ -2209,14 +2334,6 @@ async function init() {
       toast(S.live.mic_muted ? 'Microphone muted' : 'Microphone unmuted');
     } catch (e) { toast(e.message, true); }
   };
-  $('#btnRefreshInsights').onclick = async () => {
-    if (!S.live) return;
-    try {
-      const r = await api('/api/session/insights/refresh', {});
-      S.live = r.state; renderLive();
-      toast(r.started ? 'Refreshing highlights…' : 'Not enough new content yet, or a refresh is in progress');
-    } catch (e) { toast(e.message, true); }
-  };
   $('#liveSearch').oninput = (e) => { S.liveSearch = e.target.value; if (S.live) renderTranscript(S.live); };
   $('#btnFilterMarked').onclick = () => {
     S.onlyMarked = !S.onlyMarked;
@@ -2225,7 +2342,8 @@ async function init() {
   };
   $('#btnViewNotes').onclick = () => { if (S.live) openMeeting(S.live.id); };
   $('#btnNewMeeting').onclick = async () => {
-    await api('/api/session/new', {}).catch(() => {});
+    try { await api('/api/session/new', {}); }
+    catch (e) { toast(e.message, true); return; }
     S.live = null; S.utts = []; S.since = 0;
     $('#startTopic').value = '';
     $('#startTitle').value = defaultTitle();

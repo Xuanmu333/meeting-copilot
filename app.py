@@ -146,13 +146,6 @@ def screen_dip() -> tuple[int, int]:
 
 
 def open_window(url: str, width: int = 1560, height: int = 980) -> bool:
-    # Windows 下已经开着就直接把它提到前台，别再开第二个
-    existing = find_app_window()
-    if existing:
-        bring_to_front(existing)
-        LOG.info("界面窗口已经开着，已置于前台")
-        return True
-
     exe = find_browser()
     if not exe:
         LOG.warning("没找到 Chrome/Edge，改用默认浏览器打开")
@@ -252,6 +245,12 @@ def main() -> int:
     ap.add_argument("--width", type=int, default=1560)
     ap.add_argument("--height", type=int, default=980)
     args = ap.parse_args()
+
+    # Windows 重复打开界面时，避免再启动一套录音服务和知识库后台任务。
+    if not args.no_window and (existing := find_app_window()):
+        bring_to_front(existing)
+        LOG.info("界面窗口已经开着，已置于前台")
+        return 0
 
     import server
 

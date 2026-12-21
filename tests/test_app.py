@@ -146,6 +146,52 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(session.insights["topic_questions"], ["验证"])
         self.assertFalse(session._insights_running)
 
+    def test_review_retries_with_shorter_context_and_questions_only(self):
+        client = FakeLLM("")
+        client.chat = Mock(side_effect=[RuntimeError("HTTP 400: context length exceeded"),
+            '{"general_questions":["交付日期？"],"detected_topic":"交付"}'])
+        rows = [{"text":"历史内容"*5000+"最新内容"}]
+        result = insights.live_insights(client, rows, knowledge="资料"*3000)
+        self.assertEqual(result["general_questions"], ["交付日期？"])
+        self.assertEqual(result["topic_questions"], [])
+        first, second = [call.args[0] for call in client.chat.call_args_list]
+        self.assertNotIn('"actions"', first[0]["content"])
+        self.assertLess(len(second[-1]["content"]), len(first[-1]["content"]))
+        self.assertIn("最新内容", second[-1]["content"])
+        self.assertFalse(json.loads(second[-1]["content"])["history"])
+
+    def test_review_recovers_from_invalid_response_without_retrying_auth(self):
+        client = FakeLLM("")
+        client.chat = Mock(side_effect=["not JSON", '{"general_questions":["谁来跟进？"]}'])
+        self.assertEqual(insights.live_insights(client, [{"text":"确认责任人"}])["general_questions"], ["谁来跟进？"])
+        client.chat = Mock(side_effect=RuntimeError("HTTP 401: PRIVATE_DETAIL"))
+        with self.assertRaises(RuntimeError):
+            insights.live_insights(client, [{"text":"确认责任人"}])
+        client.chat.assert_called_once()
+
+    def test_review_works_without_wiki_and_redacts_errors(self):
+        session = server.LiveSession({}, title="test", sys_id=None, mic_id=None, out_root="")
+        session.utterances = [{"text":"测试", "speaker":"A"}]
+        session.wiki = Mock(policy={"mode": "learn"})
+        session.wiki.context.side_effect = RuntimeError("PRIVATE_DETAIL")
+        client = FakeLLM('{"general_questions":["怎么验证？"]}')
+        with patch("common.LLMClient", return_value=client), self.assertLogs("session", "WARNING") as logs:
+            session._run_insights("")
+            self.assertEqual(session.insights["general_questions"], ["怎么验证？"])
+            client.chat = Mock(side_effect=RuntimeError("HTTP 401: PRIVATE_DETAIL"))
+            session._run_insights("")
+            self.assertIn("401", session.review_error)
+            self.assertNotIn("PRIVATE_DETAIL", session.review_error + str(logs.output))
+
+    def test_gateway_failure_discards_private_response_and_preserves_context_signal(self):
+        client = common.LLMClient({"llm":{"base_url":"http://localhost:11434/v1","model":"test"}})
+        client.opener.open = Mock(side_effect=urllib.error.HTTPError(
+            "http://localhost", 400, "bad request", {}, io.BytesIO(b"context too long PRIVATE_DETAIL")))
+        with self.assertRaises(RuntimeError) as error:
+            client.chat([])
+        self.assertNotIn("PRIVATE_DETAIL", str(error.exception))
+        self.assertIn("context", str(error.exception))
+
     def test_safe_join_blocks_traversal(self):
         with tempfile.TemporaryDirectory() as tmp:
             ok = common.safe_join(tmp, "a", "b.txt")
@@ -272,6 +318,59 @@ class ServerIntegrationTests(unittest.TestCase):
         status, _hdrs, raw = self._req(path, body)
         self.assertEqual(status, 200)
         return json.loads(raw.decode("utf-8"))
+
+    def test_export_does_not_disguise_raw_transcript_as_notes(self):
+        folder = Path(self.rec_dir)/"meeting"
+        folder.mkdir()
+        (folder/"transcript.md").write_text("private transcript")
+        path = "/api/sessions/meeting/export?format=md"
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            self._req(path)
+        self.assertEqual(err.exception.code, 409)
+        (folder/"summary.md").write_text("  ")
+        (folder/"summary.json").write_text('{"overview":"summary only"}')
+        _, headers, data = self._req(path)
+        self.assertIn("summary only", data.decode())
+        self.assertNotIn("private transcript", data.decode())
+        self.assertIn("-notes.md", headers["Content-Disposition"])
+
+    def test_audio_playback_ranges(self):
+        folder = Path(self.rec_dir) / "long"
+        folder.mkdir()
+        raw = _make_wav_bytes(40)
+        (folder / "sys.wav").write_bytes(raw)
+        for requested, expected in [("bytes=3-8", raw[3:9]), ("bytes=100-", raw[100:]), ("bytes=-200", raw[-200:])]:
+            req = urllib.request.Request(self.base + "/media/long/sys.wav", headers={"Range": requested})
+            with urllib.request.urlopen(req, timeout=5) as res:
+                self.assertEqual(res.status, 206)
+                self.assertTrue(res.read() == expected)
+                self.assertEqual(int(res.headers["Content-Length"]), len(expected))
+        self.assertEqual(self._req("/media/long/sys.wav")[2], raw)
+
+    def test_standalone_followups_retired(self):
+        for url, body in [("/api/followups", None), ("/api/followups", {}), ("/api/followups/update", {})]:
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                self._req(url, body)
+            self.assertEqual(err.exception.code, 404)
+
+    def test_live_references_without_ai(self):
+        wiki = self.httpd.wiki()
+        wiki.brain.exe = None
+        sid = wiki.import_material("复测邮件", "温度异常已排除，固件版本仍待确认。", "邮件")
+        wiki.set_mode("local")
+        wiki.update({})
+        session = server.LiveSession({}, title="评审", sys_id=None, mic_id=None, out_root=self.rec_dir)
+        session.wiki = wiki
+        session._add_utterance({"text": "固件版本确认了吗？", "speaker": "A"})
+        with patch.object(server.APP, "session", session):
+            request = {"session_id": session.session_id}
+            result = self._json("/api/session/references", request)
+            self.assertEqual(result["scope"], session.snapshot()["review"]["knowledge_scope"])
+            self.assertEqual(result["hits"][0]["sources"][0]["id"], sid)
+            wiki.set_mode("off")
+            self.assertFalse(self._json("/api/session/references", request)["hits"])
+            with self.assertRaises(urllib.error.HTTPError):
+                self._json("/api/session/references", {"session_id": "other"})
 
     def test_wiki_scope_filters_search_qa_and_prior_chat(self):
         for sid, text in (("m1", "复测条件已确认"), ("m2", "未公开复测方案")):

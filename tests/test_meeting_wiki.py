@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from meeting_wiki import MeetingWiki, learn, rerank_evidence
 from common import LLMClient
@@ -61,7 +61,7 @@ class WikiTests(unittest.TestCase):
         synthesis = next(h for h in hits if h.get("synthesis"))
         self.assertEqual(set(synthesis["depends"]), {"01", "02"})
         self.assertEqual({r["session_id"] for r in synthesis["evidence"]}, {"01", "02"})
-        self.assertIn("变化", (self.w.store / "pages" / (synthesis["key"] + ".md")).read_text())
+        self.assertIn("变化", (self.w.store / "pages" / (synthesis["key"] + ".md")).read_text(encoding="utf-8"))
         calls = len(self.model.calls)
         self.w.update({})
         self.assertEqual(calls, len(self.model.calls))
@@ -69,11 +69,100 @@ class WikiTests(unittest.TestCase):
         (self.root / "02").rename(self.root / ".trash-02")
         self.assertFalse(any(e.get("synthesis") for e in self.w.search("低温")))
         self.w.update({})
-        self.assertNotIn("变化", (self.w.store / "pages" / (synthesis["key"] + ".md")).read_text())
+        self.assertNotIn("变化", (self.w.store / "pages" / (synthesis["key"] + ".md")).read_text(encoding="utf-8"))
         self.meeting("01", "修订：低温复测通过")
         self.w.update({})
         self.assertIn("修订", self.w.context("低温"))
         self.assertEqual(sum("本次发言" in c for c in self.model.calls), 3)
+
+    def test_deleted_meeting_stops_remaining_batches(self):
+        self.meeting("01", "首段")
+        path = self.root / "01" / "transcript.json"
+        path.write_text(json.dumps({"utterances": [{"text": "复测" * 100}] * 3}), encoding="utf-8")
+        self.model.max_input_chars = 1200
+        self.w.set_mode("learn")
+
+        def delete_during_first_request(*args, **kwargs):
+            if (self.root / "01").exists():
+                (self.root / "01").rename(self.root / ".trash-01")
+            return '{"cards":[]}'
+
+        with patch.object(self.model, "chat", side_effect=delete_during_first_request) as chat:
+            self.w.update({})
+        self.assertEqual(chat.call_count, 1)
+        self.assertFalse(self.w.search())
+
+    def test_failed_model_switch_does_not_hide_previous_cached_cards(self):
+        self.meeting("01", "低温复测已通过")
+        self.w.set_mode("learn")
+        self.w.update({})
+        self.assertEqual(len(self.w.search(kind="case")), 1)
+        with patch.object(self.model, "model", "other"), patch.object(self.model, "chat", side_effect=RuntimeError):
+            self.w.update({})
+        self.w.update({})
+        self.assertEqual(len(self.model.calls), 1)
+        self.assertEqual(len(self.w.search(kind="case")), 1)
+        self.assertFalse(self.w.note)
+
+    def test_chat_history_expires_after_source_deletion(self):
+        import server
+        self.meeting("01", "低温复测")
+        self.meeting("02", "低温复测记录")
+        self.w.set_mode("local")
+        self.w.update({})
+        handler = Mock()
+        handler.server.wiki.return_value = self.w
+        handler._json.side_effect = lambda result: result
+        history = [{"role": "assistant", "content": "旧记录"}]
+        body = {"question": "低温复测", "scope": self.w.status({})["scope"], "history": history}
+        with patch.object(server.APP, "cfg", {}), patch("insights.ask", return_value="回答") as ask:
+            server.Handler._api_post(handler, "/api/kb/ask", body)
+            self.assertEqual(ask.call_args.args[-1], history)
+            server.Handler._api_post(handler, "/api/kb/ask", dict(body, session_ids=["01"]))
+            self.assertFalse(ask.call_args.args[-1])
+            with patch.object(server.APP, "cfg", {"llm": {"model": "other"}}):
+                server.Handler._api_post(handler, "/api/kb/ask", body)
+                self.assertFalse(ask.call_args.args[-1])
+            (self.root / "02").rename(self.root / ".trash-02")
+            result = server.Handler._api_post(handler, "/api/kb/ask", body)
+            self.assertFalse(ask.call_args.args[-1])
+            self.assertEqual(result["scope"], self.w.status({})["scope"])
+            self.assertNotEqual(result["scope"], body["scope"])
+            ask.side_effect = lambda *_: (self.root / "01").rename(self.root / ".trash-01")
+            server.Handler._api_post(handler, "/api/kb/ask", body)
+            handler._err.assert_called_once()
+
+    def test_live_references_follow_discussion_and_respect_scope(self):
+        self.meeting("old", "低温复测时固件版本需要统一到 V3。")
+        self.meeting("live", "低温复测固件版本已经统一。")
+        doc = self.w.import_material("采购邮件", "项目进展\n电池交期已提前到周三。", "邮件")
+        query = ["低温复测的固件版本怎么选？"]
+        self.assertEqual(self.w.live_references(query, "live"), [])
+        self.w.set_mode("local")
+        self.w.update({})
+        hits = self.w.live_references(query, "live")
+        self.assertEqual([h["sources"][0]["id"] for h in hits], ["old"])
+        self.assertEqual(hits[0]["sources"][0]["start"], 18)
+        query.append("电池交期是几号？")
+        hits = self.w.live_references(query, "live")
+        self.assertEqual([h["sources"][0]["id"] for h in hits], [doc])
+        self.assertEqual(hits[0]["sources"][0]["paragraph"], 2)
+        self.w.set_mode("local", [doc])
+        self.assertEqual(self.w.live_references(query, "live"), [])
+        self.assertFalse(self.model.calls)
+
+    def test_live_references_prefer_cases_and_skip_noise(self):
+        self.meeting("old", "低温复测已通过")
+        self.meeting("question", "低温复测能通过吗？")
+        self.w.set_mode("learn")
+        self.w.update({})
+        calls = len(self.model.calls)
+        hits = self.w.live_references(["低温复测结果如何？"], "live")
+        self.assertEqual([h["kind"] for h in hits], ["case"])
+        self.assertEqual(hits[0]["sources"][0]["id"], "old")
+        self.assertEqual(len(self.model.calls), calls)
+        for text in ("", "？", "大家好", "讨论一下运输成本", "关闭条件"):
+            self.assertEqual(self.w.live_references([text], "live"), [])
 
     def test_live_review_reuses_new_question_methods_with_their_sources(self):
         self.meeting("01", "复测采用什么关闭条件？")
@@ -86,6 +175,22 @@ class WikiTests(unittest.TestCase):
         self.assertIn("《02》", context)
         self.w.set_mode("learn", ["02"])
         self.assertNotIn("《02》", self.w.context("关闭条件", for_review=True))
+
+    def test_purge_while_disabled_removes_derived_pages_without_calling_model(self):
+        self.meeting("01", "低温问题一")
+        self.meeting("02", "低温问题二")
+        self.w.set_mode("learn")
+        self.w.update({})
+        self.w.set_mode("off")
+        (self.root / "01").rename(self.root / ".trash-01")
+        calls = len(self.model.calls)
+        self.w.forget_trashed(["01-123456"])
+        self.assertEqual(len(self.model.calls), calls)
+        pages = list((self.w.store / "pages").glob("*.md"))
+        self.assertEqual(len(pages), 1)
+        self.assertIn("低温问题二", pages[0].read_text(encoding="utf-8"))
+        self.assertEqual(len(list((self.w.store / "cache").glob("*.json"))), 1)
+        self.assertFalse(list((self.w.store / "synthesis").glob("*.json")))
 
     def test_local_mode_and_switch_off(self):
         self.meeting("one", "关键路径")
@@ -123,9 +228,30 @@ class WikiTests(unittest.TestCase):
         self.assertEqual(progress["completed"], 1)
         self.assertFalse(any(progress["counts"].values()))
 
+    def test_naming_a_mic_speaker_only_relearns_the_changed_source(self):
+        self.meeting("01", "先固定固件版本再改变温度")
+        self.meeting("02", "已核对验收标准")
+        path = self.root / "01" / "transcript.json"
+        path.write_text(json.dumps({"utterances": [
+            {"speaker": "Mic A", "text": "先固定固件版本再改变温度"}]}), encoding="utf-8")
+        self.w.set_mode("learn")
+        self.w.update({})
+        self.assertEqual(self.w.status({})["learning"]["counts"]["person"], 1)
+        self.assertFalse(self.w.search(kind="person", ids=["01"]))
+        meta = path.with_name("session.json")
+        meta.write_text(json.dumps({"speaker_names": {"Mic A": "张工"}}), encoding="utf-8")
+        self.w.update({})
+        self.w.update({})
+        self.assertEqual(sum("本次发言" in c for c in self.model.calls), 3)
+        self.assertEqual(self.w.status({})["learning"]["counts"]["person"], 2)
+        self.assertEqual(self.w.search(kind="person", ids=["01"])[0]["speaker"], "张工")
+
     def test_uncertain_speaker_and_bad_refs(self):
-        cards = learn(self.model, [{"speaker": "远端?", "text": "结果待定"}], [], lambda: True)
-        self.assertEqual([c["kind"] for c in cards], ["case", "question"])
+        for label in ("远端?", "Mic ?", "Mic A", "Mic 27", "Speaker A", "Me"):
+            cards = learn(self.model, [{"speaker": label, "text": "结果待定"}], [], lambda: True)
+            self.assertEqual([c["kind"] for c in cards], ["case", "question"])
+        named = learn(self.model, [{"speaker": "Michelle", "text": "先核对样机"}], [], lambda: True)
+        self.assertEqual(named[-1]["person"], "Michelle")
 
     def test_reranker_validates_model_indices_and_preserves_rest(self):
         self.w.brain.reranker = "rerank"

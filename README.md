@@ -1,16 +1,14 @@
-# 碳基到硅基 · 会议实时转写与会议纪要
+# Meeting Copilot · 会议实时转写与会议纪要
 
 会议录音、实时转写和说话人分离在本机完成。会后默认使用本地模型精修。可在「设置 → 语音与转写 → 会后精修」选择 GPT Transcribe。启用后，处理新录音、导入音频及重新转写时，应用会将本地识别到的发言片段发送给 OpenAI，按 API 用量计费。云端失败时保留本地文字稿。转写密钥可在设置页输入（仅本次运行有效），也可通过 `OPENAI_API_KEY` 环境变量提供。
 
 会议纪要、实时追问和知识库归纳共用「设置 → AI 模型」。选择通义千问、DeepSeek、OpenAI、Claude 或 Gemini，填写该服务商提供的模型名称和 API Key，测试连接并保存即可。公司部署的模型使用「自定义 / 公司网关」填写接口地址与模型 ID。
 
-**会中评审**　在「设置 → AI 模型」配置对话模型，开始会议时勾选「实时转写」和「AI 实时要点与评审追问」。首段转写出现后，助手会将近期文字发给该模型。有新发言时约每 45 秒更新一次，也可以手动刷新。右侧上方给出通用追问，下方按主题追问。助手从发言中识别主题，也可在会前或会中输入方向并点击「应用」。
-
-> 项目代号：**碳基到硅基**（carbon-to-silicon）——把会议室里的声音，变成可检索、可追问的结构化信息。
+**会中评审**　在 Home 开启 Live transcription 和 AI copilot。左侧按说话人显示实时字幕。中间显示通用追问和主题追问，支持自动识别主题和手动指定方向。首段发言出现后，助手会将近期文字发给配置的对话模型。有新发言时约每 45 秒更新一次，也可以手动刷新。右侧在启用知识库索引后显示有来源的相关原话或历史结论，点击来源可核对原文。会中 Bookmark 只标记时间点。说话人管理、会议要点和行动项在会后打开 Meetings 查看。
 
 - **语音识别**：在「设置 → 语音与转写」选择实时引擎。新配置默认千问 Qwen3-ASR-0.6B，本地按停顿分段出字幕，也可选 SenseVoice、Whisper 或 Paraformer。英文会议可选 Whisper 和 English。会后本地转写可独立选择。
 - **说话人分离**：pyannote-segmentation-3-0 + ERES2Net 声纹，离线、不需要 HuggingFace token
-- **会议纪要**：调用兼容 OpenAI 的 LLM 网关，一次调用产出结构化 JSON（概述 / 议题 / 行动项 / 决议 / 风险 / 参会人）
+- **会议纪要**：长会议分批生成概述、议题、行动项、决议、风险和参会人观点。上下文超限时缩小批次，失败后保留转写和已完成的批次，可重新生成纪要继续处理
 - **界面**：本地 HTTP 服务 + Chrome / Edge `--app` 独立窗口（无地址栏、无标签页），同时支持 **Windows** 与 **macOS**
 
 ---
@@ -35,23 +33,28 @@ python3 -m venv .venv
 
 ### Windows
 
-安装 64 位 Python 3.12，在项目目录打开 PowerShell，执行以下命令。
+安装 64 位 Python 3.12，在项目目录打开 PowerShell。以下命令会按现有配置安装模型，并额外准备会后精修用的 Qwen3-ASR 1.7B。
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe setup_models.py
-.\.venv\Scripts\python.exe setup_models.py --check
+.\.venv\Scripts\python.exe setup_models.py --large
+.\.venv\Scripts\python.exe setup_models.py --large --check
 .\run_app.bat
 ```
 
-在项目目录运行以下命令，可用模型自带的中文样音测试 Windows 批处理入口，并核对生成的 JSON 和 Markdown 文字稿。
+下载不会更改引擎选择。在 **Settings → Speech & transcription → Recognition** 中，将 **Live engine** 设为 **Qwen3-ASR 0.6B**，将 **Post-meeting engine** 设为 **Qwen3-ASR 1.7B**，然后保存。若只需本地处理语音，保留 **Cloud refinement → Local models only**。
+
+录音和导入 16 位 PCM WAV 无需 FFmpeg。导入 MP3、M4A 或 OGG 前，请将 FFmpeg 的 `bin` 目录加入 `PATH`，重新打开 PowerShell，运行 `ffmpeg -version` 确认能找到程序，然后重新启动 Meeting Copilot。
+
+以下命令分别验证 Windows 批处理入口和 SenseVoice 中文样音转写。验证 1.7B 时，请按下方说明导入样音。
 
 ```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_windows_launch.py -v
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p test_transcription.py -v
 ```
 
-首次验证可在「实时转写」页选择麦克风，系统声音选「不录系统声音」，点「开始转写」并说一句话，再点「结束转写」。若要同时录入远端会议，从系统声音列表选择正在播放会议的扬声器或耳机回环设备。要单独验证识别引擎，也可以用「导入本地音频」选取 `models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/test_wavs/zh.wav`，处理完毕后查看原文转写。
+首次验证可在 **Home** 选择麦克风，将 **System audio** 设为 **Don’t record system audio**，点 **Start recording** 并说一句话，看到实时字幕后点 **End meeting**。要同时录入远端会议，选择正在播放会议的扬声器或耳机回环设备。也可以点 **Import audio** 导入 `models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/test_wavs/zh.wav`，处理完成后在 **Meetings** 中检查文字稿是否包含“早上”和“下午”。
 
 程序会：
 
@@ -60,7 +63,7 @@ py -3.12 -m venv .venv
 3. 用 Chrome / Edge 的应用模式打开独立窗口，并按屏幕缩放居中显示
 4. 找不到 Chrome / Edge 时退回系统默认浏览器
 
-关闭窗口，或点界面右上角的「退出程序」，服务就会结束。
+窗口已打开时，再次运行启动脚本会切回原窗口。退出时请点左下角的 **Quit** 并关闭窗口，仅关闭浏览器窗口可能让服务继续运行。
 
 ### 命令行参数
 
@@ -78,11 +81,10 @@ python app.py --no-window --port 8765
 
 | 页面 | 能做什么 |
 |---|---|
-| **实时转写** | 开始/暂停/结束录音，支持麦克风静音、实时字幕条、立即刷新实时洞察、标记重点；实时显示逐句转写 + 说话人标签；结束后按设置自动精修（重识别 + 说话人分离 + 生成纪要） |
-| **会议记录 → 查看纪要** | 顶部可快速切换会议；三个标签页：会议纪要（概述/议题/行动项表/决议/风险）、原文转写（可搜索、点击跳转录音播放）、摘要幻灯片（支持导出独立 HTML 幻灯片）；支持编辑、重新生成、复制纪要、导出（Markdown / HTML 幻灯片 / 纯文本 / JSON）、上传/下载会议附件、生成汇报邮件与「问这次会议」 |
+| **实时转写** | 开始/暂停/结束录音，支持麦克风静音、实时字幕条、刷新追问和知识库提示、标记重点；实时显示逐句转写 + 说话人标签；结束后按设置自动精修（重识别 + 说话人分离 + 生成纪要） |
+| **会议记录 → 查看纪要** | 查看概述、议题、行动项、决议、风险和摘要幻灯片，识别或合并说话人，搜索原文并跳转录音。支持编辑、重新生成、复制纪要、上传和下载附件、生成汇报邮件与会后问答。点击 Export 直接下载 Markdown 纪要 |
 | **会议记录** | 列出所有会议，搜索、按时间/时长/名称排序；支持导入音频、回收站恢复与清空；点开详情可改名、重命名/合并说话人、重新转写、点击转写跳转回放录音、打开文件夹、移入回收站 |
 | **知识库** | 跨会议全文检索（命中带会议名、时间、发言人、时间戳）；支持多轮追问 AI 汇总历史会议回答问题 |
-| **待跟进** | 新建跟进事项，按状态查看、补充结论和结案 |
 | **设置** | AI 模型、语音与转写、显示与输出、数据与应用。说话人和识别性能归在语音与转写内 |
 
 多个窗口可以同时开着：任何窗口都会持续轮询 `/api/state`，在 A 窗口开的会，B 窗口立刻能看到。
@@ -91,13 +93,15 @@ python app.py --no-window --port 8765
 
 配置 AI 对话模型后，实时助手根据本场发言生成通用追问，并自动识别议题，也可以手动指定主题。知识库开启「自动归纳并建立索引」后，会中追问会参考相关历史方法及原文依据。
 
+在 Home 或 Meetings 点击 **Import audio**，可导入 16 位 PCM WAV、MP3、M4A 或 OGG。网页按块上传，原文件上限 4 GiB，非 WAV 格式需 FFmpeg。勾选自动转写后按设置生成纪要。转写完成后，已开启的知识库会自动纳入文字稿。长音频的说话人分析仍需要整轨内存。
+
 在「知识库 → 上传文档」可多选 UTF-8 Markdown 或 TXT 文件，每份最多 2 MB。也可通过本机接口 `POST /api/wiki/materials/upload?filename=<URL 编码的文件名>` 上传，Content-Type 为 `application/octet-stream`，请求体为文件原始字节。成功返回资料 ID，可以在「查看原始资料」核对原文。
 
 ### 本地会议 Wiki
 
 在「知识库 → 后台归纳与来源范围」选择纳入的历史会议和整理模式，然后点击「应用」。新完成的文字稿会自动纳入。后台约每 30 秒检查一次，新增或修订会议会更新相关知识页。知识库保存在当前录音目录的 `.meeting-wiki/` 内，Markdown 页面位于 `pages/`。每个录音目录有自己的知识库与会议范围。
 
-- **仅在本地建立索引**使用最终文字稿和时间戳生成会议来源页，支持在知识库搜索后点击原话跳转。本模式下会中评审只使用本场发言；主动使用「向知识库提问」会把相关文字发给已配置的对话模型。
+- **仅在本地建立索引**使用最终文字稿和时间戳生成会议来源页，支持在知识库搜索后点击原话跳转。本模式下会中 AI 追问只使用本场发言，右栏独立检索本地资料；主动使用「向知识库提问」会把相关文字发给已配置的对话模型。
 - **自动归纳并建立索引**通过「设置 → AI 模型」中的模型提炼提问方法、问题与解决、人物思路。多场会议出现同一主题时，系统会将有来源的状态变化、联系和证据缺口写回主题页，并供会中追问使用。选用远程模型时，选中的文字材料会发送到该网关。要完全在本机归纳，可配置本机 Ollama 的对话模型及网关 `http://127.0.0.1:11434/v1`。BGE-M3 用于检索，归纳需要可生成文本的模型。
 - 在 PATH 中找到 GBrain CLI 时，应用建立独立的本地 PGLite 索引。如果首次建库时本机 Ollama 已提供 `bge-m3`，就启用向量与关键词混合召回。候选原话由本地 rerank 服务（如已配置在 8081 端口）或 BGE-M3 相似度重新排序。缺少 GBrain 时可直接使用本地文字检索。查看「知识库」内状态可了解当前引擎。
 
@@ -106,7 +110,7 @@ python app.py --no-window --port 8765
 程序同时录两轨：
 
 - **系统轨（sys）**：远端声音。Windows 通过回环设备（WASAPI loopback / 立体声混音）采集；macOS 默认不提供系统回环，如需采集远端声音可安装虚拟声卡（如 BlackHole 2ch，程序会自动识别进回环列表），或仅选麦克风单轨录制。
-- **麦克风轨（mic）**：你自己说话。两轨均可单独选择「不录此轨」。
+- **麦克风轨（mic）**：如果多人共用一个麦克风，在 Settings 的 Speaker identification 中开启 **Separate voices on the microphone**。实时阶段证据不足时显示 Unconfirmed speaker。跨会议识别姓名需另行开启身份库并征得当事人同意。两轨均可单独选择「不录此轨」。
 
 在「实时转写」页展开「录音设备」可以看到本机可选项：
 
@@ -196,7 +200,7 @@ D:\录音\
 ├── app.py              # 入口：起服务 + 开独立窗口
 ├── server.py           # 本地 HTTP 服务 + JSON API（只监听 127.0.0.1）
 ├── session_manager.py  # 录音状态机、实时转写、说话人名册、标记、电平告警
-├── insights.py         # LLM：结构化纪要 / 实时要点 / 汇报邮件 / 会议问答
+├── insights.py         # LLM：结构化纪要 / 实时追问 / 汇报邮件 / 会议问答
 ├── voice_record.py     # 双轨录音引擎
 ├── transcribe.py       # 转写 + 说话人分离 + 总结管线
 ├── common.py           # 配置、日志、公共工具

@@ -334,6 +334,28 @@ def llm_ready(llm):
                 (llm.get("api_key") or local_ollama(llm["base_url"])))
 
 
+def model_error_message(exc):
+    """Return safe diagnostics without the gateway response or request data."""
+    text = str(exc)
+    status = re.search(r"HTTP (\d{3})", text)
+    code = status.group(1) if status else ""
+    if code in ("401", "403"):
+        return f"Access denied (HTTP {code}). Check your API key and model permissions."
+    if code == "402":
+        return "Insufficient API balance (HTTP 402). Check billing."
+    if code == "429":
+        return "Request limit reached (HTTP 429). Try again later."
+    if re.search(r"context|too long|too large|上下文|413|maximum length", text, re.I):
+        return "The request exceeds the model context limit. Check the model settings."
+    if code:
+        return f"Model request failed (HTTP {code}). Check the model ID and endpoint."
+    if re.search(r"invalid question data|empty response|truncated|incomplete or invalid output", text, re.I):
+        return "The model returned incomplete or invalid output. Try again."
+    if re.search(r"timeout|timed out", text, re.I):
+        return "Model request timed out. Try again."
+    return "Model request failed. Test the connection in Settings."
+
+
 class LLMClient:
     """OpenAI 兼容的 chat/completions 客户端（走公司代理）。"""
 
@@ -412,14 +434,14 @@ class LLMClient:
             except urllib.error.HTTPError as e:
                 detail = ""
                 try:
-                    detail = e.read().decode("utf-8", "replace")[:300]
+                    detail = e.read(2048).decode("utf-8", "replace")
                 except Exception:
                     pass
-                last_err = RuntimeError(f"HTTP {e.code}: {detail}")
+                last_err = RuntimeError(model_error_message(f"HTTP {e.code}: {detail}"))
                 if e.code in (400, 401, 403, 413, 422):
                     break
             except Exception as e:
-                last_err = e
+                last_err = RuntimeError(model_error_message(e))
             if attempt < retries - 1:
                 time.sleep(2 * (attempt + 1))
         raise RuntimeError(f"AI model request failed: {last_err}")
