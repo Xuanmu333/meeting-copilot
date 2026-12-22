@@ -117,7 +117,7 @@ def enroll(cfg, name, raw):
                        (uuid.uuid4().hex, name, key, vec.tobytes()))
 
 
-def identify(cfg, vec, *, suggest=False):
+def identify(cfg, vec, *, suggest=False, short=False):
     d = cfg.get("diarization", {})
     if vec is None or not d.get("recognize_profiles") or not STORE.exists():
         return None
@@ -128,7 +128,9 @@ def identify(cfg, vec, *, suggest=False):
                           if len(blob) == vec.nbytes), reverse=True)
     if suggest and matches and matches[0][0] >= 0.58:
         return matches[0][1]
-    if matches and matches[0][0] >= 0.72 and (len(matches) == 1 or matches[0][0]-matches[1][0] >= 0.09):
+    # Brief replies carry less evidence. Only assign a name for a stronger match.
+    if (matches and matches[0][0] >= (0.80 if short else 0.72)
+            and (len(matches) == 1 or matches[0][0]-matches[1][0] >= 0.09)):
         return matches[0][1]
     return None
 
@@ -172,19 +174,27 @@ def reconcile(cfg, audio, turns, labels, allow_merge):
     model = extractor(cfg)
     centers = {}
     spans = {}
+    matching = cfg.get("diarization", {}).get("recognize_profiles")
     for speaker in labels:
         spans[speaker] = [(a, b) for a, b, who in turns if who == speaker]
         longest = sorted(spans[speaker], key=lambda t: t[1]-t[0], reverse=True)[:4]
-        clips = [audio[int(a*16000):int(min(b,a+6)*16000)] for a, b in longest if b-a >= 1.5]
-        if not clips or sum(map(len, clips)) < 48000:
+        clips = []
+        for a, b in longest:
+            if b-a < (1 if matching else 1.5):
+                continue
+            if matching and any(x < b and y > a and who != speaker for x, y, who in turns):
+                continue
+            clips.append(audio[int(a*16000):int(min(b,a+6)*16000)])
+        length = sum(map(len, clips))
+        if length < (16000 if matching else 48000):
             continue
         vec = embedding(model, np.concatenate(clips))
         if vec is None:
             continue
-        name = identify(cfg, vec)
+        name = identify(cfg, vec, short=length < 48000)
         if name:
             labels[speaker] = name
-        elif allow_merge:
+        elif allow_merge and length >= 48000:
             for other, center in centers.items():
                 if vec @ center < 0.78:
                     continue

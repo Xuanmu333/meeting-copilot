@@ -213,18 +213,19 @@ class RealtimeTranscriber:
     # ------------------------------------------------------------ 说话人
 
     def _speaker_for(self, track: str, a16: np.ndarray) -> str:
-        if track == "mic" and not self.diarize_mic:
+        single_mic = track == "mic" and not self.diarize_mic
+        matching = self.cfg.get("diarization", {}).get("recognize_profiles")
+        if single_mic and not matching:
             return self.mic_label
         prefix = "Mic " if track == "mic" else self.remote_prefix
         try:
             vec = voices.embedding(self.extractor, a16)
-            if len(a16) >= 32000:
-                name = voices.identify(self.cfg, vec)
-                if name:
-                    return name
+            name = voices.identify(self.cfg, vec, short=len(a16) < 32000) if matching else None
+            if name or single_mic:
+                return name or self.mic_label
             pool = self._speakers.setdefault(track, voices.SpeakerPool())
             index = pool.assign(vec, len(a16)/16000, self.speaker_threshold)
             return voices.label(prefix, index) if index is not None else prefix + "?"
         except Exception as exc:
             LOG.warning("Speaker matching unavailable: %s", exc)
-            return prefix + "?"
+            return self.mic_label if single_mic else prefix + "?"

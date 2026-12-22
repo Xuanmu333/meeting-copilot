@@ -60,6 +60,59 @@ class AudioImportTests(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=5) as res:
             return json.load(res)["session"]
 
+    def test_consent_from_meeting_a_enables_recognition_in_meeting_b(self):
+        from realtime import RealtimeTranscriber
+
+        def voice(action, **body):
+            request = urllib.request.Request(self.base + "/api/voices/" + action, data=json.dumps(body).encode(),
+                                             headers={"Content-Type": "application/json", "Origin": self.base})
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return json.load(response)
+
+        cfg = server.APP.cfg
+        cfg["diarization"]["recognize_profiles"] = False
+        config = self.root.parent / "config.json"
+        config.write_text(json.dumps(cfg), encoding="utf-8")
+        a = self.root / self.upload(sample())["id"]
+        turn = dict(speaker="Speaker A", track="sys", start=0, end=6, text="测试")
+        (a / "transcript.json").write_text(json.dumps({"utterances": [turn]}), encoding="utf-8")
+        with patch.dict(os.environ, VOICE_RECORD_CONFIG=str(config)), \
+                patch.object(voices, "detector", return_value=None), patch.object(voices, "extractor"), \
+                patch.object(voices, "embedding", return_value=np.array([1, 0], np.float32)):
+            clip = voice("preview", id=a.name, label=turn["speaker"])
+            self.assertFalse(clip["enabled"])
+            self.assertTrue(clip["enough"])
+            for options in ({"consent": True}, {"enable_identification": True}):
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    voice("enroll", audio=clip["audio"], name="张工", **options)
+                self.assertEqual(error.exception.code, 403)
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                voice("enroll", audio=base64.b64encode(sample(2)).decode(), name="张工",
+                      consent=True, enable_identification=True)
+            self.assertEqual(error.exception.code, 400)
+            self.assertFalse(server.APP.cfg["diarization"]["recognize_profiles"])
+            self.assertFalse(voices.STORE.exists())
+            voice("enroll", audio=clip["audio"], name="张工", consent=True, enable_identification=True)
+
+            cfg = common.load_config(str(config))
+            self.assertTrue(cfg["diarization"]["recognize_profiles"])
+            speaker = RealtimeTranscriber(cfg, "")
+            for track in ("sys", "mic"):
+                self.assertEqual(speaker._speaker_for(track, np.ones(24000, np.float32)), "张工")
+            b = self.root / "B"
+            b.mkdir()
+            (b / "mic.wav").write_bytes(sample())
+            (b / "session.json").write_text(json.dumps({"tracks": {"mic": {"file": "mic.wav"}}}))
+            engine = Mock()
+            engine.name = "test"
+            engine.transcribe.return_value = [dict(start=0, end=6, text="测试", words=[])]
+            with patch.object(transcribe, "create_engine", return_value=engine):
+                for shared in (True, False):
+                    cfg["diarization"]["diarize_mic"] = shared
+                    with patch.object(transcribe, "diarize", return_value=[(0, 6, 0)]):
+                        data = transcribe.process_session(cfg, str(b), do_summary=False, do_correct=False)
+                    self.assertEqual(data["utterances"][0]["speaker"], "张工")
+
     def test_upload_transcribe_recognize_and_index(self):
         wav = sample()
         engine = Mock()

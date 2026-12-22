@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from meeting_wiki import MeetingWiki, learn, rerank_evidence
+from meeting_wiki import MeetingWiki, learn, live_question, rerank_evidence
 from common import LLMClient
 
 
@@ -163,6 +163,56 @@ class WikiTests(unittest.TestCase):
         self.assertEqual(len(self.model.calls), calls)
         for text in ("", "？", "大家好", "讨论一下运输成本", "关闭条件"):
             self.assertEqual(self.w.live_references([text], "live"), [])
+
+    def test_live_answer_uses_contextual_question_then_cited_source(self):
+        import server
+        sid = self.w.import_material("测试邮件", "低温复测统一使用固件 V3。", "邮件")
+        self.w.set_mode("local")
+        self.w.update({})
+        session = server.LiveSession({}, title="评审", sys_id=None, mic_id=None, out_root=str(self.root))
+        session.wiki = self.w
+        for text in ["低温复测有过波动。", "要排查环境差异。", "先看温度。", "还有固件。", "用哪一版？"]:
+            session._add_utterance({"text": text, "speaker": "A"})
+        question = "低温复测统一用哪个固件版本？"
+        model = Mock(enabled=True, max_input_chars=3000)
+        model.chat.return_value = json.dumps({"general_questions": [], "knowledge_question": question})
+        handler = Mock()
+        handler.server.wiki.return_value = self.w
+        handler._json.side_effect = lambda value: value
+
+        def lookup():
+            return server.Handler._api_post(handler, "/api/session/references", {"session_id": session.session_id})
+
+        with patch.object(server.APP, "session", session), patch("common.LLMClient", return_value=model):
+            before = lookup()
+            session._run_insights("")
+            with patch.object(self.w, "search", wraps=self.w.search) as search:
+                result = lookup()
+                search.assert_called_once_with(question, limit=16)
+            self.assertEqual(result["count"], before["count"])
+            self.assertEqual(result["question"], question)
+            self.assertEqual(result["hits"][0]["text"], "低温复测统一使用固件 V3。")
+            self.assertEqual(result["hits"][0]["sources"][0]["id"], sid)
+            self.w.set_mode("local", [sid])
+            self.assertEqual(lookup()["hits"], [])
+            session._add_utterance({"text": "电池交期是几号？", "speaker": "B"})
+            self.assertEqual(lookup()["question"], "电池交期是几号？")
+            self.w.set_mode("off")
+            self.assertEqual(lookup()["question"], "")
+        model.chat.assert_called_once()
+        sent = json.loads(model.chat.call_args.args[0][-1]["content"])
+        self.assertIn("低温复测", sent["transcript"])
+        self.assertNotIn("V3", str(sent))
+
+    def test_live_question_local_fallback_and_no_topic(self):
+        self.assertFalse(live_question(["好的，谢谢！", "？"]))
+        self.assertIn("固件版本", live_question(["固件版本需要统一。", "上次有进展吗？"]))
+        self.assertIn("固件版本", live_question(["固件版本需要统一。", "张工，上次那个问题解决了吗？"]))
+        self.assertIn("Battery delivery", live_question(["Battery delivery moved to Friday."]))
+        self.assertEqual(live_question(["低温复测通过了吗？"], "运费是多少？"), "低温复测通过了吗？")
+        question = "DVT 样机何时交付？"
+        self.assertEqual(live_question(["DVT 样机交付", "好的。"], question, 1), question)
+        self.assertEqual(live_question(["DVT 样机交付", "DVT 电池的温升如何？"], question, 1), "DVT 电池的温升如何？")
 
     def test_live_review_reuses_new_question_methods_with_their_sources(self):
         self.meeting("01", "复测采用什么关闭条件？")

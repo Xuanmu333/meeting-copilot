@@ -4,7 +4,11 @@
 
 会议纪要、实时追问和知识库归纳共用「设置 → AI 模型」。选择通义千问、DeepSeek、OpenAI、Claude 或 Gemini，填写该服务商提供的模型名称和 API Key，测试连接并保存即可。公司部署的模型使用「自定义 / 公司网关」填写接口地址与模型 ID。
 
-**会中评审**　在 Home 开启 Live transcription 和 AI copilot。左侧按说话人显示实时字幕。中间显示通用追问和主题追问，支持自动识别主题和手动指定方向。首段发言出现后，助手会将近期文字发给配置的对话模型。有新发言时约每 45 秒更新一次，也可以手动刷新。右侧在启用知识库索引后显示有来源的相关原话或历史结论，点击来源可核对原文。会中 Bookmark 只标记时间点。说话人管理、会议要点和行动项在会后打开 Meetings 查看。
+**会中评审**　在 Home 开启 Live transcription 和 AI copilot。左侧按说话人显示实时转写。中间显示通用追问和主题追问，支持自动识别主题和手动指定方向。首段发言出现后，助手会将近期文字发给配置的对话模型。有新发言时约每 45 秒更新一次，也可以手动刷新。会中 Bookmark 只标记时间点。说话人管理、会议要点和行动项在会后打开 Meetings 查看。
+
+**会中知识问答**　启用知识库索引后，右侧以 Q 展示当前讨论需要查证的问题，用它检索已选资料，将相关原话或历史结论作为 A 列出。点击来源可核对原文。找不到依据时明确提示未命中。Q 由会中追问模型在同一次请求中结合近期发言归纳。若模型未配置、尚未返回或话题已切换，系统会在本地从近期发言提取问题。关闭自动追问时可点击右栏 Refresh 手动检索。
+
+**连续开会**　结束录音并保存后，可直接点击 **Start another meeting**。上一场的精修和纪要在后台继续，进度及失败提示见 **Meetings**。请保持应用运行，退出会中断未完成的任务。
 
 - **语音识别**：在「设置 → 语音与转写」选择实时引擎。新配置默认千问 Qwen3-ASR-0.6B，本地按停顿分段出字幕，也可选 SenseVoice、Whisper 或 Paraformer。英文会议可选 Whisper 和 English。会后本地转写可独立选择。
 - **说话人分离**：pyannote-segmentation-3-0 + ERES2Net 声纹，离线、不需要 HuggingFace token
@@ -111,6 +115,7 @@ python app.py --no-window --port 8765
 
 - **系统轨（sys）**：远端声音。Windows 通过回环设备（WASAPI loopback / 立体声混音）采集；macOS 默认不提供系统回环，如需采集远端声音可安装虚拟声卡（如 BlackHole 2ch，程序会自动识别进回环列表），或仅选麦克风单轨录制。
 - **麦克风轨（mic）**：如果多人共用一个麦克风，在 Settings 的 Speaker identification 中开启 **Separate voices on the microphone**。实时阶段证据不足时显示 Unconfirmed speaker。跨会议识别姓名需另行开启身份库并征得当事人同意。两轨均可单独选择「不录此轨」。
+- **跨会议识别** 在 **Meetings → 会议 A → Speakers → Identify or merge** 试听至少 5 秒清晰的单人发言。征得本人同意后填写姓名，勾选 **Recognize this person in future meetings**，点击 **Save voiceprint**。只改姓名对本场生效。首次保存会启用本机身份库，可在 **Settings → Speakers** 关闭匹配或删除声纹。下一场会议的实时转写和会后处理都会尝试匹配，证据不足时保留原标签。声纹保存在本机用户目录下的 `.meeting-copilot/voices.sqlite3`，匹配到的姓名可能随文字稿发给配置的 AI。已有会议可通过 **Re-transcribe audio** 重新识别。
 
 在「实时转写」页展开「录音设备」可以看到本机可选项：
 
@@ -143,12 +148,19 @@ recordings/20261210-163348_PDC_TPM/
 
 ## 五、配置
 
-改 `D:\录音\config.json`（也可以直接在界面的「设置」页改，保存后下一场会议生效）。常用项：
+在 **Settings → Speech & transcription** 管理本机词表。
+
+- **Hot words → Import CSV** 支持 UTF-8（含 BOM）和 GB18030，文件上限 1 MB。可每格填一个词，或在多列文件中把目标列表头设为 `热词` 或 `hotword`。系统跳过空值，去重后合并到现有列表。核对后点 **Save changes**，下次开始识别时生效。热词会作为 Qwen、Whisper 的提示，开启 AI 术语纠错时也会发给配置的模型。
+- **Replace** 在实时转写或 **Meetings → Transcript** 中选中错词，点击 Replace，核对匹配次数后输入正确写法。默认记住规则，以后实时转写、会后精修和导入音频都在本地自动替换。取消勾选只改本场。匹配区分大小写，范围为单个转写片段。已生成的纪要保留原样，需要更新时可重新生成。
+- **Auto-replace** 可查看和移除规则。输入相同的原词与新的正确写法即可更新规则。保存后不会批量改写其他历史会议。
+
+也可以直接修改本地 `config.json`，例如
 
 ```jsonc
 {
   "asr":  { "backend": "sensevoice", "max_chunk_seconds": 8 },
-  "hotwords": "",                       // 行业黑话 / 产品名 / 人名，识别和总结都会用
+  "hotwords": ["PDC", "固件版本"],
+  "replacements": {"温渡": "温度"},
   "llm":  { "base_url": "...", "model": "...", "proxy": "http://<公司代理>:3128" }
 }
 ```

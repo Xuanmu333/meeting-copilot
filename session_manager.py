@@ -17,7 +17,7 @@ import time
 
 import numpy as np
 
-from common import llm_ready, get_logger, load_config, resolve_path, safe_join
+from common import llm_ready, get_logger, load_config, replace_terms, resolve_path, safe_join
 
 LOG = get_logger("session")
 
@@ -96,6 +96,7 @@ class LiveSession:
         self.warnings: list[str] = []
 
         self.utterances: list[dict] = []
+        self.local_replacements = {}
         self.speakers: dict[str, dict] = {}      # label -> {name, color, role, seconds}
         self.clips = {}
         self.merged = {}
@@ -263,6 +264,7 @@ class LiveSession:
             if not client.enabled:
                 return
             with self._lock:
+                count = len(self.utterances)
                 rows = [dict(u, speaker=self.name_map.get(u["speaker"], u["speaker"]))
                         for u in self.utterances[-120:]]
             knowledge = ""
@@ -279,6 +281,10 @@ class LiveSession:
             if self._stop_evt.is_set() or cfg is not self.cfg:
                 return
             res = live_insights(client, rows, topic=scope, knowledge=knowledge)
+            if res.get("knowledge_question"):
+                res["question_count"] = count
+                if knowledge:
+                    res["question_scope"] = self.wiki.scope_id(policy)
             with self._lock:
                 if cfg is self.cfg and scope == self.review_topic:
                     self.insights = res
@@ -323,12 +329,30 @@ class LiveSession:
                 "t": float(item.get("t", 0)),
                 "end": float(item.get("end", 0)),
                 "speaker": label,
-                "text": item.get("text", ""),
+                "text": replace_terms(item.get("text", ""), self.cfg.get("replacements", {})),
                 "track": item.get("track", ""),
                 "marked": False,
             })
 
     # ------------------------------------------------------------ 操作
+
+    def update_replacements(self, saved: dict, old="", new="", remember=False):
+        with self._lock:
+            if old:
+                if remember:
+                    self.local_replacements.pop(old, None)
+                else:
+                    self.local_replacements[old] = new
+                for row in self.utterances:
+                    row["text"] = row["text"].replace(old, new)
+                self.insights = {"general_questions": [], "topic_questions": []}
+            rules = {**saved, **self.local_replacements}
+            if not old and rules == self.cfg.get("replacements", {}):
+                return
+            self.cfg = dict(self.cfg, replacements=rules)
+            if self.live_insights_enabled:
+                self._review_pending = self._insights_running
+                self._last_insight_at = self._last_insight_count = 0
 
     def mark(self, label: str = "Highlight") -> dict:
         t = self.elapsed()
@@ -488,6 +512,7 @@ class LiveSession:
                     "title": self.title, "duration": self.elapsed(),
                     "started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.started_at)),
                 })
+                self.post["notes_generated"] = True
             else:
                 self.post["error"] = "No AI model configured, so only the transcript was created (Settings → AI model)."
             self.post["done"] = True

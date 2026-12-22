@@ -245,8 +245,7 @@ const S = {
   llm: { enabled: false, model: '' },
   realtimeBackend: '',
   asr: { backend: 'sensevoice', language: 'auto' },
-  ui: { subtitle: true, font_size: 15, auto_summary: true },
-  subtitle: true,
+  ui: { font_size: 15, auto_summary: true },
   devices: { loopbacks: [], mics: [], default_sys: null, default_mic: null },
   live: null,
   utts: [],
@@ -275,7 +274,7 @@ const S = {
   probeTimer: null,
   settingsProbeTimer: null,
   settingsProbeId: null,
-  jobTimer: null,
+  processing: new Set(),
   busy: false,
 };
 
@@ -492,7 +491,7 @@ async function refreshDevices() {
 
 function startProbe() {
   stopProbe();
-  if (S.view !== 'live' || (S.live && S.live.recording)) return;
+  if (S.view !== 'live' || S.live) return;
   const sysId = $('#selSys').value, micId = $('#selMic').value;
   if (sysId && sysId !== '__none__') api('/api/devices/probe/start', { id: sysId }).catch(() => {});
   if (micId && micId !== '__none__' && micId !== sysId) api('/api/devices/probe/start', { id: micId }).catch(() => {});
@@ -556,10 +555,12 @@ async function startMeeting() {
 function startPolling() {
   stopPolling();
   const tick = async () => {
+    const timer = S.pollTimer;
     await pollState();
+    if (timer !== S.pollTimer) return;
     S.pollTimer = setTimeout(tick, (S.live && S.live.recording) ? 700 : 2500);
   };
-  tick();
+  S.pollTimer = setTimeout(tick, 0);
 }
 function stopPolling() {
   if (S.pollTimer) { clearTimeout(S.pollTimer); S.pollTimer = null; }
@@ -567,20 +568,21 @@ function stopPolling() {
 
 async function pollState() {
   try {
-    const since = S.since, previousId = S.live?.id;
+    const since = S.since, before = S.live;
     const res = await api('/api/state?since=' + since);
-    if (since !== S.since || previousId !== S.live?.id) return;
+    if (since !== S.since || before !== S.live) return;
+    if (res.processing) syncProcessing(res.processing);
     if (!res.state) {
       if (S.live) { S.live = null; S.utts = []; S.since = 0; renderLive(); }
       return;
     }
     const st = res.state;
-    const before = S.live;
     S.live = st;
     if (before && before.id !== st.id) {
       S.utts = []; S.since = 0; S._uttRenderKey = '';
       const full = await api('/api/state?since=0');
-      if (full.state) {
+      if (S.live !== st) return;
+      if (full.state?.id === st.id) {
         S.live = full.state;
         S.utts = full.state.utterances || [];
         S.since = S.utts.length;
@@ -590,9 +592,7 @@ async function pollState() {
       S.since += st.utterances.length;
     }
     if (st.recording) S.base = Date.now() - (st.elapsed || 0) * 1000;
-    const wasDone = before && before.post && before.post.done;
     renderLive();
-    if (st.post && st.post.done && !wasDone) refreshSessions();
   } catch (e) { /* keep UI alive on transient errors */ }
 }
 
@@ -653,7 +653,6 @@ function renderRunning(st) {
     ? '<path d="M2 2l20 20"/><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.3V6a3 3 0 0 0-5.9-.7"/><path d="M19 11a7 7 0 0 1-1.2 3.9M5 11a7 7 0 0 0 10.6 6M12 18v3"/>'
     : '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>';
   $('#lblMicToggle').textContent = !hasMic ? 'No mic' : st.mic_muted ? 'Muted' : 'Mic on';
-  $('#btnSubtitle').classList.toggle('on', S.subtitle !== false);
 }
 
 function liveSpeakerTurns() {
@@ -675,6 +674,8 @@ function liveSpeakerTurns() {
 
 function renderTranscript(st) {
   const body = $('#transcriptBody');
+  const selection = window.getSelection();
+  if (selection && !selection.isCollapsed && body.contains(selection.anchorNode)) return;
   const spkByLabel = {};
   (st.speakers || []).forEach((s) => { spkByLabel[s.label] = s; });
   const spkSig = (st.speakers || []).map((s) => `${s.label}:${s.name}:${s.role}:${s.color}`).join('|');
@@ -702,13 +703,6 @@ function renderTranscript(st) {
     if (!follow) body.scrollTop = prevTop;
   }
 
-  const bar = $('#subtitleBar');
-  const last = S.utts[S.utts.length - 1];
-  if (last && S.subtitle !== false) {
-    const sp = spkByLabel[last.speaker] || { name: last.speaker, color: '#a5b4fc' };
-    bar.classList.remove('hidden');
-    bar.innerHTML = `<span class="sub-spk" style="color:${esc(sp.color)}">${esc(speakerLabel(sp.name))}</span><span class="sub-txt">${esc(last.text)}</span>`;
-  } else bar.classList.add('hidden');
   if (follow) body.scrollTop = body.scrollHeight;
 }
 
@@ -718,7 +712,7 @@ function referenceCard(hit) {
     return `<button type="button" class="answer-source" data-id="${esc(r.id)}" data-start="${Number(r.start)}">
       ${esc(displayTitle(r.title))} ↗<small>${esc(fmtDate(r.date))} · ${esc(position)}</small></button>`;
   });
-  return `<article class="answer-card"><div class="q-label">${hit.kind === 'case' ? 'Previous finding' : 'Source excerpt'}</div>
+  return `<article class="answer-card"><div class="q-label">A · ${hit.kind === 'case' ? 'Previous finding' : 'Source excerpt'}</div>
     <p>${esc(hit.text)}</p>${links[0]}${links.length > 1 ? `<details><summary>More sources (${links.length - 1})</summary>${links.slice(1).join('')}</details>` : ''}
   </article>`;
 }
@@ -741,12 +735,16 @@ async function renderReferences(st, manual = false) {
     button.disabled = !st.utterance_total;
     box.innerHTML = off
       ? '<p class="pane-status">Find related answers in past meetings and imported documents. Local indexing works without an AI model.</p><button type="button" class="btn secondary sm" id="enableIndex">Enable local index</button>'
-      : `<p class="pane-status">${review.auto ? 'Relevant excerpts and findings will appear as people speak.' : 'Auto-refresh is off. Select Refresh to check the latest discussion.'}</p>`;
+      : `<p class="pane-status">${review.auto ? 'The current discussion will appear as a question with answers from your sources.' : 'Auto-refresh is off. Select Refresh to check the latest discussion.'}</p>`;
   }
   const state = references;
   if (off || state.busy || !st.recording) return;
   button.disabled = !st.utterance_total;
-  if (!st.utterance_total || (!manual && (!review.auto || st.paused || st.utterance_total === state.count || Date.now() < state.next))) return;
+  if (!st.utterance_total || (!manual && (!review.auto || st.paused))) return;
+  // The AI summary can arrive after the local lookup, without another utterance.
+  const summary = JSON.stringify([st.insights?.knowledge_question, st.insights?.question_count]);
+  if (!manual && summary === state.summary && (st.utterance_total === state.count || Date.now() < state.next)) return;
+  state.summary = summary;
   state.busy = button.disabled = true;
   state.next = Date.now() + 6000;
   if (!state.count) box.innerHTML = '<p class="pane-status">Checking knowledge…</p>';
@@ -755,8 +753,11 @@ async function renderReferences(st, manual = false) {
     if (state !== references || S.live?.id !== st.id || !S.live.recording || result.scope !== review.knowledge_scope) return;
     // A newer utterance will trigger the next lookup. Keep this result visible meanwhile.
     state.count = result.count;
-    const html = result.hits.length ? result.hits.map(referenceCard).join('')
-      : '<p class="pane-status">No close match in the selected sources.</p>';
+    const answers = result.hits.length ? result.hits.map(referenceCard).join('')
+      : '<p class="pane-status">A · No close match in the selected sources.</p>';
+    const html = result.question === undefined ? answers : result.question
+      ? `<div class="answer-question"><strong>Q</strong><span>${esc(result.question)}</span></div>${answers}`
+      : '<p class="pane-status">Waiting for a clear topic in the conversation.</p>';
     if (state.html !== html) { box.innerHTML = html; box.scrollTop = 0; state.html = html; }
   } catch (e) {
     if (state === references) {
@@ -810,7 +811,7 @@ function renderDone(st) {
     <li class="${i < idx ? 'done' : i === idx ? 'cur' : ''}"><span class="st-ico">${i < idx ? ICON.check : ''}</span>${esc(s)}</li>`).join('');
   const icon = $('#doneIcon');
   if (p.running) {
-    $('#doneTitle').textContent = 'Processing your meeting';
+    $('#doneTitle').textContent = 'Processing in the background';
     $('#doneMsg').textContent = p.progress || 'Working…';
     $('#doneProgress').style.width = Math.min(92, 18 + idx * 24) + '%';
     icon.className = 'done-icon spin';
@@ -819,11 +820,11 @@ function renderDone(st) {
     $('#doneProgress').style.width = '100%';
     icon.className = 'done-icon ok';
     icon.innerHTML = ICON.check;
-    $('#doneTitle').textContent = p.error ? 'Finished with warnings' : 'Your notes are ready';
-    $('#doneMsg').textContent = p.error ? p.error : 'Transcript and meeting notes have been generated.';
+    $('#doneTitle').textContent = p.error ? 'Finished with warnings' : p.notes_generated ? 'Your notes are ready' : 'Your transcript is ready';
+    $('#doneMsg').textContent = p.error || (p.notes_generated ? 'Transcript and meeting notes have been generated.' : p.progress);
     if (p.done && p.warning) $('#doneMsg').textContent += ' ' + p.warning;
   }
-  $('#btnViewNotes').disabled = !p.done;
+  $('#btnViewNotes').textContent = p.running ? 'View progress in Meetings' : 'Open meeting notes';
 }
 
 // ---- live speaker management
@@ -836,7 +837,7 @@ function manageVoices(meeting, live, selected) {
   if (!speakers.length) return toast('No speakers yet');
   const base = live ? '/api/session' : '/api/sessions/' + encodeURIComponent(meeting.id);
   openModal(`<h3>Identify speakers</h3>
-    <p class="modal-sub">Listen for one clear voice. Names apply to this meeting unless you save a voiceprint. Regenerate existing notes to update names.</p>
+    <p class="modal-sub">Check the sample for one clear voice. Renaming alone only changes this meeting. Regenerate existing notes to update names.</p>
     <select id="voicePick" aria-label="Speaker">${speakers.map(s => `<option value="${esc(s.key)}">${esc(speakerLabel(s.name))} · ${ms(s.seconds)}</option>`).join('')}</select>
     <div id="voicePanel"></div>
     <div class="modal-foot"><button class="btn secondary" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>`);
@@ -856,7 +857,7 @@ function manageVoices(meeting, live, selected) {
     let clip;
     merge.onchange = () => {
       input.disabled = permission.hidden = !!merge.value;
-      save.textContent = merge.value ? 'Merge' : 'Save';
+      save.textContent = merge.value ? 'Merge' : $('#voiceOptIn')?.checked ? 'Save voiceprint' : 'Save for this meeting';
     };
     merge.onchange();
     api('/api/voices/preview', { id: meeting.id, live, label, offset }).then(result => {
@@ -867,21 +868,26 @@ function manageVoices(meeting, live, selected) {
         ${clip.suggestion ? `<button class="btn secondary sm" id="voiceHint">Possibly ${esc(clip.suggestion)} · Use name</button>` : ''}`;
       if (clip.multiple) $('#voiceNext').onclick = () => show(offset + 1);
       if (clip.suggestion) $('#voiceHint').onclick = () => { if (!merge.value) input.value = clip.suggestion; };
-      if (!clip.enabled) permission.textContent = 'For future recognition, enable Settings → Speakers → Identify enrolled speakers.';
-      else if (!clip.enough) permission.textContent = 'Voiceprints need at least 5 seconds of speech.';
-      else permission.innerHTML = '<label><input type="checkbox" id="voiceOptIn"> This person agreed to save or update their local voiceprint from this sample. Matched names may reach the configured AI.</label>';
+      if (!clip.enough) permission.textContent = 'Future recognition needs 5 seconds of clear speech. Try another sample or upload a WAV in Settings → Speakers.';
+      else {
+        permission.innerHTML = `<label><input type="checkbox" id="voiceOptIn"> <b>Recognize this person in future meetings</b><br>
+          This person agreed to save or update their voiceprint on this device.
+          ${clip.enabled ? '' : 'This also turns on matching for all saved voices.'}
+          Matched names may reach the configured AI.</label>`;
+        $('#voiceOptIn').onchange = merge.onchange;
+      }
     }).catch(e => { sample.textContent = e.message; });
     save.onclick = async () => {
       const name = input.value.trim(), dst = merge.value;
       const enroll = !dst && $('#voiceOptIn')?.checked;
       if (!dst && !name) return toast('Enter a name', true);
-      if (enroll && name === speakerLabel(label) && /^(Speaker |Mic |Me$)/.test(name))
+      if (enroll && name === speakerLabel(label) && /^(Speaker\b|Mic\b|Me$)/.test(name))
         return toast('Enter the person’s name first', true);
       if (dst && !confirm('Merge all turns into the selected speaker for this meeting?')) return;
       save.disabled = pick.disabled = true;
       try {
         if (enroll) {
-          await api('/api/voices/enroll', { name, audio: clip.audio, consent: true });
+          await api('/api/voices/enroll', { name, audio: clip.audio, consent: true, enable_identification: !clip.enabled });
           permission.textContent = 'Voiceprint saved locally.';
         }
         if (dst || name !== speakerLabel(original.name)) {
@@ -895,7 +901,7 @@ function manageVoices(meeting, live, selected) {
           } else loadNotes(meeting.id);
         }
         if (panel.isConnected) closeModal();
-        toast(enroll ? 'Local voice profile saved' : 'Speaker updated');
+        toast(enroll ? 'Voiceprint saved for future meetings' : 'Speaker updated for this meeting only');
       } catch (e) { toast(e.message, true); }
       finally { save.disabled = pick.disabled = false; }
     };
@@ -942,9 +948,11 @@ function renderHistoryList(list) {
       if (g !== group) { group = g; html += `<div class="mt-group">${esc(g)}</div>`; }
     }
     const badges = [];
-    if (s.has_summary) badges.push('<span class="badge ok"><span class="bdot"></span>Notes ready</span>');
+    if (s.processing) badges.push('<span class="badge">Processing…</span>');
+    else if (s.processing_error) badges.push('<span class="badge warn">Check notes</span>');
+    else if (s.has_summary) badges.push('<span class="badge ok"><span class="bdot"></span>Notes ready</span>');
     else if (s.has_transcript) badges.push('<span class="badge">Transcript</span>');
-    if (!s.has_transcript) badges.push('<span class="badge warn">No transcript</span>');
+    else badges.push('<span class="badge warn">No transcript</span>');
     if (s.attachment_count) badges.push(`<span class="badge">${ICON.paperclip.replace('<svg', '<svg style="width:11px;height:11px"')}${s.attachment_count}</span>`);
     html += `<button class="mt-row" data-id="${esc(s.id)}" type="button">
       <span class="mt-title"><span class="ri-ico">${s.source === 'Imported' ? ICON.upload : ICON.wave}</span>
@@ -988,8 +996,7 @@ async function loadNotes(id) {
     renderNotes();
     renderChrome();
     renderRecent();
-    const job = res.session.job;
-    if (job && job.running) watchJob(res.session.id);
+    if (res.session.job?.running) S.processing.add(res.session.id);
   } catch (e) {
     $('#notesWrap').innerHTML = `<div class="card">${emptyState('warn', 'Couldn’t open this meeting', e.message)}</div>`;
   }
@@ -1006,7 +1013,7 @@ function summaryHtml(d) {
   if (!s) {
     const running = d.job && d.job.running;
     return `<section class="card">${emptyState('spark', running ? 'Generating notes…' : 'No notes yet',
-      running ? (d.job.progress || 'This usually takes 10–60 seconds.')
+      running ? 'You can start another meeting while this one finishes.'
         : S.llm.enabled ? 'Generate structured notes — overview, topics, action items, decisions and risks.'
           : 'Connect an AI model in Settings to generate notes from the transcript.',
       running ? '' : S.llm.enabled
@@ -1092,6 +1099,63 @@ function bindTranscriptSeek(containerSel, audioSel) {
   });
 }
 
+function bindReplace(button, container, live) {
+  button.onmousedown = e => e.preventDefault(); // Keep the selected text until click.
+  button.onclick = () => {
+    const meeting = live ? S.live : S.notesDetail;
+    if (!meeting) return;
+    const selection = window.getSelection();
+    const selected = selection && $(container).contains(selection.anchorNode) &&
+      $(container).contains(selection.focusNode) ? selection.toString().trim() : '';
+    const term = selected || (live ? S.liveSearch : S.notesSearch).trim();
+    selection?.removeAllRanges();
+    openModal(`<h3>Replace in transcript</h3>
+      <p class="modal-sub">Replace all exact, case-sensitive matches in this meeting. ${live
+        ? 'This includes new speech and post-meeting refinement.'
+        : 'Regenerate existing notes separately to update them.'}</p>
+      <label class="field"><span class="field-label">Recognized as</span>
+        <input id="replaceOld" maxlength="128" value="${esc(term)}"></label>
+      <label class="field"><span class="field-label">Replace with</span>
+        <input id="replaceNew" maxlength="128"></label>
+      <label><input type="checkbox" id="rememberTerm" checked> Remember for future meetings and audio imports</label>
+      <div class="modal-foot"><span id="matchCount" class="left muted sm" aria-live="polite"></span>
+        <button class="btn secondary" id="mCancel">Cancel</button>
+        <button class="btn primary" id="mOk">Replace all</button></div>`);
+    const from = $('#replaceOld'), to = $('#replaceNew'), save = $('#mOk');
+    from.oninput = to.oninput = () => {
+      const old = from.value.trim(), words = live ? S.utts : meeting.utterances;
+      const count = old ? words.reduce((n, u) => n + u.text.split(old).length - 1, 0) : 0;
+      $('#matchCount').textContent = old ? (count === 1 ? '1 match' : count + ' matches') : '';
+      save.disabled = !count || !to.value.trim() || old === to.value.trim();
+    };
+    from.oninput();
+    (term ? to : from).focus();
+    $('#mCancel').onclick = closeModal;
+    save.onclick = async () => {
+      save.disabled = true;
+      const remember = $('#rememberTerm').checked;
+      try {
+        const r = await api('/api/sessions/' + encodeURIComponent(meeting.id) + '/replace',
+          { old: from.value.trim(), new: to.value.trim(), remember, live });
+        if (save.isConnected) closeModal();
+        if (live && S.live?.id === meeting.id && S.live.recording) {
+          S.live = r.state;
+          S.utts = r.state.utterances;
+          S.since = S.utts.length;
+          S._uttRenderKey = S.liveSearch = $('#liveSearch').value = '';
+          references = null;
+          renderLive();
+        } else if (!live && S.notesDetail?.id === meeting.id) {
+          S.notesDetail = r.session;
+          S.notesSearch = '';
+          renderNotes();
+        }
+        toast('Replaced ' + r.count + (remember ? ' · Rule saved in Speech & transcription' : ' · This meeting only'));
+      } catch (e) { toast(e.message, true); save.disabled = false; }
+    };
+  };
+}
+
 function slidesHtml(d) {
   const s = d.summary;
   if (!s) return `<section class="card">${emptyState('ppt', 'No slides yet', 'Slides are built from the meeting notes. Generate notes first.')}</section>`;
@@ -1161,6 +1225,7 @@ function renderNotes() {
       <div class="toolbar" style="margin-bottom:10px">
         <div class="search-field grow"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
           <input id="notesSearch" placeholder="Search this transcript" value="${esc(S.notesSearch)}"/></div>
+        <button class="btn secondary sm" id="btnNotesReplace" ${d.job?.running ? 'disabled title="Wait for processing to finish"' : 'title="Select a term or enter it manually"'}>${ICON.edit} Replace</button>
         ${hasAudio ? '<span class="muted sm">Click any line to play from that moment</span>' : ''}
       </div>
       <div id="notesTranscript">${transcriptHtml(d.utterances || [], S.notesSearch, hasAudio, colors)}</div></section>`;
@@ -1170,7 +1235,10 @@ function renderNotes() {
 
   const pending = d.pending_notes;
   const resume = pending ? `<div class="callout info">Notes incomplete · ${pending.completed} of ${pending.total} parts saved. Transcript retained. <button class="btn secondary sm" id="retryNotes">Resume notes</button></div>` : '';
-  const job = d.job && d.job.running ? `<div class="callout info" style="margin:0">${ICON.refresh}<div><b>Processing…</b> ${esc(d.job.progress || '')}</div></div>` : resume;
+  const warning = d.job?.error || d.job?.warning;
+  const job = d.job?.running
+    ? `<div class="callout info" style="margin:0">${ICON.refresh}<div><b>Processing…</b> <span id="jobProgress">${esc(d.job.progress || '')}</span></div></div>`
+    : (warning ? `<div class="callout warn">${esc(warning)}</div>` : '') + resume;
 
   $('#notesWrap').innerHTML = `
     <div class="md-head">
@@ -1259,6 +1327,7 @@ function renderNotes() {
   const hs = $('#btnHistSpk'); if (hs) hs.onclick = () => manageVoices(d, false);
   const od = $('#btnOpenDir'); if (od) od.onclick = () => openFolder(d);
   const ns = $('#notesSearch');
+  if (ns) bindReplace($('#btnNotesReplace'), '#notesTranscript', false);
   if (ns) ns.oninput = () => {
     S.notesSearch = ns.value;
     $('#notesTranscript').innerHTML = transcriptHtml(d.utterances || [], S.notesSearch, hasAudio, colors);
@@ -1304,28 +1373,21 @@ function exportAs(id) {
 }
 function openFolder(d) { api(`/api/sessions/${encodeURIComponent(d.id)}/open-folder`, {}).catch((e) => toast(e.message, true)); }
 
-function watchJob(id) {
-  clearInterval(S.jobTimer);
-  S.jobTimer = setInterval(async () => {
-    try {
-      const r = await api('/api/sessions/' + encodeURIComponent(id));
-      const job = r.session.job;
-      if (S.view === 'notes' && S.notesId === id) {
-        S.notesDetail = r.session;
-        if (!job || !job.running) renderNotes();
-        else {
-          const box = $('#notesWrap .callout.info div');
-          if (box) box.innerHTML = `<b>Processing…</b> ${esc(job.progress || '')}`; else renderNotes();
-        }
-      }
-      if (!job || job.done || !job.running) {
-        clearInterval(S.jobTimer);
-        if (job && job.error) toast('Processing failed: ' + job.error, true);
-        else if (job) toast(job.warning || 'Processing complete', !!job.warning);
-        refreshSessions();
-      }
-    } catch (e) { clearInterval(S.jobTimer); }
-  }, 1300);
+// Track every background job in the lightweight state poll. A long transcript
+// is fetched again only when its open detail page needs the finished result.
+function syncProcessing(progress) {
+  const running = new Set(Object.keys(progress));
+  if ([...S.processing].some(id => !running.has(id))) {
+    if (S.view === 'history') loadHistory();
+    else refreshSessions();
+  }
+  S.processing = running;
+  const d = S.notesDetail;
+  if (S.view !== 'notes' || d?.id !== S.notesId || !d?.job?.running) return;
+  if (!running.has(d.id)) { loadNotes(); return; }
+  d.job.progress = progress[d.id];
+  const label = $('#jobProgress');
+  if (label) label.textContent = d.job.progress;
 }
 
 async function regenerate(d) {
@@ -1333,7 +1395,7 @@ async function regenerate(d) {
     await api(`/api/sessions/${encodeURIComponent(d.id)}/regenerate`, {});
     toast('Generating notes…');
     loadNotes(d.id);
-    watchJob(d.id);
+    S.processing.add(d.id);
   } catch (e) { toast(e.message, true); }
 }
 
@@ -1348,7 +1410,7 @@ async function reprocess(d) {
     await api(`/api/sessions/${encodeURIComponent(d.id)}/process`, { summary: true, correct: true });
     toast('Re-transcribing and generating notes…');
     loadNotes(d.id);
-    watchJob(d.id);
+    S.processing.add(d.id);
   } catch (e) { toast(e.message, true); }
 }
 
@@ -1568,7 +1630,7 @@ function openImportModal() {
       toast(process ? 'Imported — transcribing in the background…' : 'Audio imported');
       await refreshSessions();
       openMeeting(r.session.id, { tab: process ? 'summary' : 'details' });
-      if (process) watchJob(r.session.id);
+      if (process) S.processing.add(r.session.id);
     } catch (e) {
       toast(e.message, true);
       btn.disabled = false; btn.innerHTML = `${ICON.upload} Import`;
@@ -1715,7 +1777,7 @@ async function loadSettings() {
 
 function mergePatch(dst, src) {
   for (const [k, v] of Object.entries(src || {})) {
-    if (v && typeof v === 'object' && !Array.isArray(v)) {
+    if (k !== 'replacements' && v && typeof v === 'object' && !Array.isArray(v)) {
       dst[k] = Object.assign({}, dst[k] || {}, v);
     } else if (v !== undefined) {
       dst[k] = v;
@@ -1742,6 +1804,7 @@ function collectTabPatch() {
     patch.realtime = { enabled: chk('sRealtime'), backend: val('sLiveBackend'), max_segment_seconds: Number(val('sMaxSeg')) };
     patch.audio = { sample_rate: Number(val('sRate')) };
     patch.hotwords = (S.hotwords || []).slice();
+    patch.replacements = Object.fromEntries(S.replacements);
     if (val('sSysDev')) { S.devices.default_sys = val('sSysDev'); localStorage.setItem('dev_sys', val('sSysDev')); }
     if (val('sMicDev')) { S.devices.default_mic = val('sMicDev'); localStorage.setItem('dev_mic', val('sMicDev')); }
   }
@@ -1751,7 +1814,7 @@ function collectTabPatch() {
     patch.diarization = { recognize_profiles: chk('sProfiles'), community: chk('sCommunity'), diarize_mic: chk('sDiarMic') };
   }
   if ($('#sFont')) {
-    patch.ui = { subtitle: chk('sSubtitle'), font_size: Number(val('sFont')), auto_summary: chk('sAutoSum') };
+    patch.ui = { font_size: Number(val('sFont')), auto_summary: chk('sAutoSum') };
     patch.llm = { detail: ['concise', 'standard', 'detailed'][Number(val('sDetail'))], output_language: val('sOutLang') };
     patch.audio = { output_dir: val('sOutDir') };
   }
@@ -1775,6 +1838,7 @@ function stashSettingsTab() {
     if (cur[sec]) Object.assign(S.settings[sec] || (S.settings[sec] = {}), cur[sec]);
   }
   if (cur.hotwords) S.settings.hotwords = cur.hotwords.slice();
+  if (cur.replacements) S.settings.replacements = cur.replacements;
 }
 
 const sw = (id, on) => `<label class="switch"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}><span></span></label>`;
@@ -1794,8 +1858,10 @@ function modelsHtml(ms) {
 function bindVoiceLibrary() {
   const list = $('#voiceList');
   function show({ profiles }) {
-    list.innerHTML = profiles.map(p => srow(esc(p.name), p.samples + ' sample(s)',
-      `<button type="button" class="btn secondary sm" data-profile="${esc(p.id)}">Delete</button>`)).join('');
+    list.innerHTML = profiles.map(p => srow(esc(p.name), p.samples + ' sample(s)' +
+      (p.model !== S.settings.diarization.embedding ? ' · Different model. Delete and enroll again to match.' : ''),
+      `<button type="button" class="btn secondary sm" data-profile="${esc(p.id)}">Delete</button>`)).join('')
+      || '<p class="muted sm">No saved voices. Open a meeting → Speakers → Identify or merge to save a sample with consent.</p>';
   }
   api('/api/voices/list', {}).then(show).catch(e => toast(e.message, true));
   list.onclick = async e => {
@@ -1958,9 +2024,17 @@ function renderSettings() {
           <option value="local">Local models only</option>
           <option value="gpt" ${st.asr.cloud_refine === undefined ? 'disabled' : ''} ${st.asr.cloud_refine ? 'selected' : ''}>GPT Transcribe (${st.asr.cloud_refine === undefined ? 'restart required' : 'cloud'})</option></select>`, { top: true, for: 'sRefinement' }) +
         srow('OpenAI API key', 'Kept for this session only. For permanent use set OPENAI_API_KEY.', `<input type="password" class="input" name="asr_token_secret" autocomplete="off" spellcheck="false" id="sTranscriptionKey" placeholder="${st.asr.has_transcription_key ? 'Configured — leave blank to keep' : 'sk-…'}">`, { id: 'transcriptionKeyRow', cls: st.asr.cloud_refine ? '' : 'hidden', for: 'sTranscriptionKey' }) +
-        srow('Hot words', 'Product names, jargon and people. Used by Qwen live recognition and AI correction.', `<div style="width:100%;max-width:520px">
+        srow('Hot words', 'Hints for Qwen and Whisper. AI correction sends this list to the configured model. Import one term per cell or use a “hotword” column.', `<div class="vocabulary">
           <div class="hotwords-box" id="hwBox"></div>
-          <div class="inline-form" style="margin-top:8px"><input id="hwInput" class="input sm" placeholder="Type a word and press Enter"/><button class="btn secondary sm" id="hwAdd" type="button">Add</button></div></div>`, { top: true })) +
+          <div class="inline-form"><input id="hwInput" class="input sm" placeholder="Add a hot word"/><button class="btn secondary sm" id="hwAdd" type="button">Add</button></div>
+          <div class="inline-form"><input type="file" id="hwFile" hidden accept=".csv,text/csv"/>
+            <button class="btn secondary sm" id="hwImport" type="button">${ICON.upload} Import CSV</button>
+            <span class="muted sm" id="hwCount" aria-live="polite"></span></div></div>`, { top: true }) +
+        srow('Auto-replace', 'Apply exact, case-sensitive corrections to live speech, refined transcripts and imported audio. You can also select text in a transcript and click Replace.', `<div class="vocabulary">
+          <div id="ruleList" class="hotwords-box"></div>
+          <div class="inline-form"><input class="input sm" id="ruleOld" maxlength="128" placeholder="Heard" aria-label="Heard"/>
+            → <input class="input sm" id="ruleNew" maxlength="128" placeholder="Correct" aria-label="Correct"/>
+            <button type="button" class="btn secondary sm" id="addRule">Add</button></div></div>`, { top: true })) +
       panel('Local models', 'Speech and speaker models stored on this device.',
         srow('Status', 'Missing models? Run <span class="mono">python setup_models.py</span>.', `<div style="width:100%"><div id="settingsModels">${modelsHtml(st.info && st.info.models)}</div>
           <button class="btn secondary sm" id="btnRecheckModels" type="button" style="margin-top:10px">${ICON.refresh} Check again</button></div>`, { top: true }) +
@@ -1974,6 +2048,7 @@ function renderSettings() {
     $('#sRefinement').onchange = (e) => $('#transcriptionKeyRow').classList.toggle('hidden', e.target.value !== 'gpt');
     S.hotwords = (st.hotwords || []).slice();
     const drawHw = () => {
+      $('#hwCount').textContent = S.hotwords.length + ' total · UTF-8 or GB18030 · 1 MB';
       $('#hwBox').innerHTML = S.hotwords.map((w, i) => `<span class="hw">${esc(w)}<button data-i="${i}" type="button" title="Remove">×</button></span>`).join('') ||
         '<span class="muted sm" style="padding:4px">No hot words yet</span>';
       $$('#hwBox button').forEach((b) => (b.onclick = () => { S.hotwords.splice(Number(b.dataset.i), 1); drawHw(); }));
@@ -1985,7 +2060,43 @@ function renderSettings() {
       $('#hwInput').value = '';
     };
     $('#hwAdd').onclick = addHw;
-    $('#hwInput').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addHw(); } };
+    $('#hwInput').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); addHw(); } };
+    const picker = $('#hwFile');
+    $('#hwImport').onclick = () => picker.click();
+    picker.onchange = async () => {
+      const file = picker.files[0];
+      picker.value = '';
+      if (!file) return;
+      if (!/\.csv$/i.test(file.name) || !file.size || file.size > 1024**2)
+        return toast('Choose a non-empty CSV file up to 1 MB.', true);
+      try {
+        const result = await api('/api/hotwords/preview', file);
+        if (!picker.isConnected) return;
+        const before = S.hotwords.length;
+        S.hotwords = [...new Set([...S.hotwords, ...result.hotwords])];
+        drawHw();
+        const added = S.hotwords.length - before;
+        toast(!added ? 'No new hot words' :
+          `Added ${added} hot word${added === 1 ? '' : 's'}. Review and save settings to apply.`);
+      } catch (e) { toast(e.message, true); }
+    };
+    S.replacements = new Map(Object.entries(st.replacements || {}));
+    const drawRules = () => {
+      $('#ruleList').innerHTML = [...S.replacements].map(([old, replacement]) =>
+        `<span class="hw">${esc(old)} → ${esc(replacement)}<button type="button" data-old="${esc(old)}" title="Remove">×</button></span>`
+      ).join('') || '<span class="muted sm">No saved corrections</span>';
+    };
+    drawRules();
+    $('#ruleList').onclick = e => {
+      if (S.replacements.delete(e.target.dataset.old)) drawRules();
+    };
+    $('#addRule').onclick = () => {
+      const old = $('#ruleOld').value.trim(), replacement = $('#ruleNew').value.trim();
+      if (!old || !replacement || old === replacement) return toast('Enter two different terms.', true);
+      S.replacements.set(old, replacement);
+      $('#ruleOld').value = $('#ruleNew').value = '';
+      drawRules();
+    };
     $('#btnRecheckModels').onclick = async () => {
       try {
         const r = await api('/api/models/status');
@@ -2014,7 +2125,7 @@ function renderSettings() {
     $('#sMicDev').onchange = probeMic;
   } else if (S.setTab === 'speakers') {
     main.innerHTML = panel('Speaker identification', 'Remote voices are separated automatically. Enable microphone separation for shared meeting rooms.',
-      srow('Your name', 'Shown for the microphone track.', `<input id="sMicLabel" class="input" value="${esc(st.speakers.mic_label)}"/>`, { for: 'sMicLabel' }) +
+      srow('Your name', 'Used for a personal microphone when no saved voice matches.', `<input id="sMicLabel" class="input" value="${esc(st.speakers.mic_label)}"/>`, { for: 'sMicLabel' }) +
       srow('Remote speaker prefix', 'Remote speakers are named prefix A, prefix B, …', `<input id="sRemotePrefix" class="input" value="${esc(st.speakers.remote_prefix)}"/>`, { for: 'sRemotePrefix' }) +
       srow('Separation threshold', 'Higher values split voices into more speakers.', `<div class="range-row"><span>Loose</span>
         <input type="range" id="sSpkThr" min="0.3" max="0.8" step="0.05" value="${esc(st.realtime.speaker_threshold)}"/><span>Strict</span><b id="sSpkThrV">${esc(st.realtime.speaker_threshold)}</b></div>`, { for: 'sSpkThr' }) +
@@ -2036,7 +2147,6 @@ function renderSettings() {
     $('#sSpkThr').oninput = (e) => { $('#sSpkThrV').textContent = e.target.value; };
   } else if (S.setTab === 'output') {
     main.innerHTML = panel('Live display', '',
-      srow('Captions', 'Show the latest line over the live transcript.', sw('sSubtitle', st.ui.subtitle !== false), { end: true, for: 'sSubtitle' }) +
       srow('Transcript text size', '', `<div class="range-row"><span>Small</span>
         <input type="range" id="sFont" min="13" max="20" step="1" value="${esc(st.ui.font_size || 15)}"/><span>Large</span><b id="sFontV">${esc(st.ui.font_size || 15)}</b></div>`, { for: 'sFont' })) +
       panel('Meeting notes', '',
@@ -2085,8 +2195,6 @@ async function saveSettings(silent) {
     S.llm = { enabled: !!r.settings.llm.enabled, model: r.settings.llm.model, live_insights: r.settings.llm.live_insights };
     if (patch.realtime?.enabled !== undefined) $('#optRealtime').checked = r.settings.realtime.enabled;
     if (patch.llm?.live_insights !== undefined) $('#optInsights').checked = S.llm.live_insights;
-    S.subtitle = S.ui.subtitle !== false;
-    document.body.classList.toggle('no-subtitle', !S.subtitle);
     if (r.settings.info && r.settings.info.models) { S.models = r.settings.info.models; renderModelBanner(); }
     applyFont();
     renderSystemCard();
@@ -2195,9 +2303,24 @@ function openPalette() {
   input.focus();
 }
 
-function goNewMeeting() {
+async function goNewMeeting() {
   if (S.live && S.live.recording) { showView('live'); return; }
-  showView('live');
+  if (S.busy) return;
+  if (S.live) {
+    const id = S.live.id;
+    S.busy = true;
+    try { await api('/api/session/new', { session_id: id }); }
+    catch (e) { toast(e.message, true); return; }
+    finally { S.busy = false; }
+    if (S.live && S.live.id !== id) return;
+    showView('live');
+    S.live = null; S.utts = []; S.since = 0;
+    $('#startTopic').value = '';
+    $('#startTitle').value = defaultTitle();
+    renderLive();
+    refreshDevices().catch(startProbe);
+    startPolling();
+  } else showView('live');
   setTimeout(() => { const t = $('#startTitle'); t.focus(); t.select(); }, 50);
 }
 
@@ -2207,7 +2330,7 @@ function showHelp() {
       <ol class="help-steps">
         <li><span><b>Check your audio.</b> On Home, make sure the microphone and system-audio level bars move.</span></li>
         <li><span><b>Start recording.</b> Live captions, suggested questions and answers from your knowledge base appear side by side. Use <b>Bookmark</b> for key moments.</span></li>
-        <li><span><b>End the meeting.</b> The recording is refined (recognition + speaker separation) and notes are generated.</span></li>
+        <li><span><b>End the meeting.</b> Processing continues in the background. Start another meeting immediately and check progress in Meetings.</span></li>
         <li><span><b>Follow up.</b> Open the meeting in <b>Meetings</b> to review action items, identify speakers, export Markdown or draft a recap email.</span></li>
       </ol>
       <div>
@@ -2249,13 +2372,16 @@ async function init() {
   $('#recIndicator').onclick = () => showView('live');
   $('#btnQuit').onclick = async () => {
     const recording = S.live && S.live.recording;
+    const id = S.live?.id;
     const ok = await confirmDialog({
       title: 'Quit Meeting Copilot?',
-      body: recording ? 'The meeting in progress will be stopped and saved before quitting.' : 'The local server will shut down and this window will stop responding.',
+      body: (recording ? 'The current recording will stop and be saved.' : 'The local server will shut down.') +
+        (recording || S.processing.size ? ' Quitting interrupts background processing. You can retry from Meetings.' : ''),
       okText: 'Quit', danger: true,
     });
     if (!ok) return;
-    try { if (recording) await api('/api/session/stop', {}); } catch (e) { /* ignore */ }
+    try { if (recording) await api('/api/session/stop', { session_id: id }); }
+    catch (e) { toast(e.message, true); return; }
     api('/api/quit', {}).catch(() => {});
     document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#85858e;font:14px var(--font)">Meeting Copilot has quit. You can close this window.</div>';
   };
@@ -2297,21 +2423,36 @@ async function init() {
   });
 
   $('#btnStop').onclick = async () => {
-    if (!S.live) return;
+    if (!S.live?.recording || S.busy) return;
+    const id = S.live.id;
     const ok = await confirmDialog({ title: 'End this meeting?', body: 'Recording stops and Meeting Copilot will refine the transcript and generate notes.', okText: 'End meeting', danger: true });
-    if (!ok) return;
-    try { const r = await api('/api/session/stop', {}); S.live = r.state; renderLive(); toast('Recording saved — generating notes'); }
+    if (!ok || S.live?.id !== id) return;
+    S.busy = $('#btnStop').disabled = true;
+    try {
+      const r = await api('/api/session/stop', { session_id: id });
+      if (S.live?.id !== id) return;
+      S.live = r.state;
+      S.processing.add(id);
+      renderLive();
+      refreshSessions();
+      toast('Recording saved — check progress in Meetings');
+    }
     catch (e) { toast(e.message, true); }
+    finally { S.busy = $('#btnStop').disabled = false; }
   };
   $('#btnPause').onclick = async () => {
-    if (!S.live) return;
-    try { const r = await api('/api/session/pause', { paused: !S.live.paused }); S.live = r.state; renderLive(); }
+    if (!S.live?.recording || S.busy) return;
+    try {
+      const r = await api('/api/session/pause', { session_id: S.live.id, paused: !S.live.paused });
+      if (r.state.id === S.live?.id && S.live.recording) { S.live = r.state; renderLive(); }
+    }
     catch (e) { toast(e.message, true); }
   };
   $('#btnMark').onclick = async () => {
+    if (!S.live?.recording || S.busy) return;
     try {
-      const meeting = S.live?.id;
-      const { marker } = await api('/api/session/mark', { label: 'Bookmark' });
+      const meeting = S.live.id;
+      const { marker } = await api('/api/session/mark', { session_id: meeting, label: 'Bookmark' });
       if (meeting !== S.live?.id) return;
       const turn = S.utts.findLast(u => u.t <= marker.t);
       if (turn) turn.marked = true;
@@ -2320,16 +2461,12 @@ async function init() {
     }
     catch (e) { toast(e.message, true); }
   };
-  $('#btnSubtitle').onclick = () => {
-    S.subtitle = S.subtitle === false;
-    $('#btnSubtitle').classList.toggle('on', S.subtitle);
-    document.body.classList.toggle('no-subtitle', S.subtitle === false);
-    if (S.live) renderTranscript(S.live);
-  };
+  bindReplace($('#btnLiveReplace'), '#transcriptBody', true);
   $('#btnMicToggle').onclick = async () => {
-    if (!S.live) return;
+    if (!S.live?.recording || S.busy) return;
     try {
-      const r = await api('/api/session/mic-mute', { muted: !S.live.mic_muted });
+      const r = await api('/api/session/mic-mute', { session_id: S.live.id, muted: !S.live.mic_muted });
+      if (r.state.id !== S.live?.id || !S.live.recording) return;
       S.live = r.state; renderLive();
       toast(S.live.mic_muted ? 'Microphone muted' : 'Microphone unmuted');
     } catch (e) { toast(e.message, true); }
@@ -2341,17 +2478,7 @@ async function init() {
     if (S.live) renderTranscript(S.live);
   };
   $('#btnViewNotes').onclick = () => { if (S.live) openMeeting(S.live.id); };
-  $('#btnNewMeeting').onclick = async () => {
-    try { await api('/api/session/new', {}); }
-    catch (e) { toast(e.message, true); return; }
-    S.live = null; S.utts = []; S.since = 0;
-    $('#startTopic').value = '';
-    $('#startTitle').value = defaultTitle();
-    stopPolling();
-    renderLive(); renderHome();
-    refreshDevices().catch(() => {});
-    startPolling();
-  };
+  $('#btnNewMeeting').onclick = goNewMeeting;
 
   $('#histSearch').oninput = debounce((e) => { S.histQuery = e.target.value.trim(); loadHistory(); }, 220);
   $('#histSort').onchange = (e) => { S.histSort = e.target.value; loadHistory(); };
@@ -2397,14 +2524,13 @@ async function init() {
     S.ui = b.ui || S.ui;
     S.llm = b.llm || S.llm;
     S.realtimeBackend = (b.realtime && b.realtime.backend) || '';
-    S.subtitle = S.ui.subtitle !== false;
     S.trashCount = b.trash_count || 0;
-    document.body.classList.toggle('no-subtitle', !S.subtitle);
     applyFont();
     if (b.realtime && typeof b.realtime.enabled === 'boolean') $('#optRealtime').checked = b.realtime.enabled;
     if (b.llm && typeof b.llm.live_insights === 'boolean') $('#optInsights').checked = b.llm.live_insights;
     S.devices = b.devices;
     S.sessions = b.sessions || [];
+    for (const s of S.sessions) if (s.processing) S.processing.add(s.id);
     fillDevices();
     const savedSys = localStorage.getItem('dev_sys'), savedMic = localStorage.getItem('dev_mic');
     if (savedSys && S.devices.loopbacks.some((d) => d.id === savedSys)) $('#selSys').value = savedSys;

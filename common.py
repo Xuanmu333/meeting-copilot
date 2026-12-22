@@ -291,6 +291,14 @@ def markdown_to_plain(md: str) -> str:
 
 # ---------------------------------------------------------------- 热词
 
+def replace_terms(text: str, rules: dict[str, str]) -> str:
+    """字面匹配，长词优先。一次替换的结果不再参与匹配。"""
+    if not rules:
+        return text
+    pattern = "|".join(re.escape(w) for w in sorted(rules, key=len, reverse=True) if w)
+    return re.sub(pattern, lambda m: rules[m[0]], text) if pattern else text
+
+
 def build_prompt(cfg: dict, extra_hotwords: list[str] | None = None) -> str | None:
     """把热词拼成 whisper 的 initial_prompt。"""
     words = list(cfg.get("hotwords") or [])

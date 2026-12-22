@@ -76,3 +76,8 @@ class CloudRefineTests(unittest.TestCase):
                 self.assertEqual([u["text"] for u in rows], ["第一段", "第二段"])
                 self.assertEqual([u["start"] for u in rows], [0, 3])
                 self.assertFalse(result["refine_warning"])
+                cfg["replacements"] = {"第一段": "更正", "原文": "离线更正"}
+                request.side_effect = ["第一段", "第二段"]
+                self.assertEqual(process()["utterances"][0]["text"], "更正")
+                cfg["asr"]["cloud_refine"] = False
+                self.assertEqual(process()["utterances"][0]["text"], "离线更正")

@@ -319,6 +319,63 @@ class ServerIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         return json.loads(raw.decode("utf-8"))
 
+    def test_csv_preview_merge_and_validation(self):
+        def upload(data):
+            req = urllib.request.Request(self.base + "/api/hotwords/preview", data=data,
+                                         headers={"Content-Type": "application/octet-stream"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.load(r)["hotwords"]
+        words = upload('\ufeff备注,热词\r\n1,"PDC, Inc."\r\n2, 张工 \r\n3,张工\r\n'.encode())
+        self.assertEqual(words, ["PDC, Inc.", "张工"])
+        self.assertEqual(upload("固件,,版本\n\n版本".encode("gb18030")), ["固件", "版本"])
+        self.assertEqual(self._json("/api/settings")["settings"]["hotwords"], [])
+        self._json("/api/settings", {"settings": {"hotwords": ["PDC", "张工"] + words}})
+        self.assertEqual(common.load_config()["hotwords"], ["PDC", "张工", "PDC, Inc."])
+        for data in (b"", b"hotword\n", b'"unclosed', b"abc\0", b"x"*129):
+            with self.assertRaises(urllib.error.HTTPError):
+                upload(data)
+        self.assertEqual(common.load_config()["hotwords"], ["PDC", "张工", "PDC, Inc."])
+
+    def test_replace_history_and_future_speech(self):
+        folder = Path(self.rec_dir)/"meeting"
+        folder.mkdir()
+        turn = dict(speaker="温渡", start=2, end=5, text="温渡、温渡与固件")
+        (folder/"transcript.json").write_text(json.dumps({"meta": {"duration": 5}, "utterances": [turn]}))
+        (folder/"summary.md").write_text("manual edits")
+        route = "/api/sessions/meeting/replace"
+        rule = {"old": "温渡", "new": "温度", "remember": True}
+        server.APP.jobs["meeting"] = {"running": True}
+        with self.assertRaises(urllib.error.HTTPError):
+            self._json(route, rule)
+        server.APP.jobs.clear()
+        for changes in ({"old": ""}, {"new": " "}, {"old": "not here"}, {"live": True}):
+            with self.assertRaises(urllib.error.HTTPError):
+                self._json(route, {**rule, **changes})
+        self.assertFalse(common.load_config()["replacements"])
+        result = self._json(route, rule)
+        self.assertEqual(result["count"], 2)
+        row = result["session"]["utterances"][0]
+        self.assertEqual((row["text"], row["speaker"], row["start"]), ("温度、温度与固件", "温渡", 2))
+        self.assertEqual(json.loads((folder/"transcript.json").read_text(encoding="utf-8"))["meta"]["duration"], 5)
+        self.assertIn("温度、温度与固件", (folder/"transcript.md").read_text(encoding="utf-8"))
+        self.assertEqual((folder/"summary.md").read_text(), "manual edits")
+
+        session = server.LiveSession(common.load_config(), title="B", sys_id=None, mic_id=None, out_root=self.rec_dir)
+        with patch.object(server.APP, "session", session):
+            session._add_utterance(turn)
+            route = "/api/sessions/" + session.session_id + "/replace"
+            result = self._json(route, {"old": "固件", "new": "固件版本", "live": True})
+            self.assertEqual(result["state"]["utterances"][0]["text"], "温度、温度与固件版本")
+            session._add_utterance(turn)
+            self.assertEqual(session._fallback_utterances()[-1]["text"], "温度、温度与固件版本")
+            self.assertEqual(common.load_config()["replacements"], {"温渡": "温度"})
+            self._json(route, {"old": "温度", "new": "高温", "live": True, "remember": True})
+            self.assertEqual(common.load_config()["replacements"]["温度"], "高温")
+            self._json("/api/settings", {"settings": {"replacements": {}}})
+            session._add_utterance(turn)
+            self.assertEqual(session.utterances[-1]["text"], "温渡、温渡与固件版本")
+        self.assertEqual(common.replace_terms("a+aaa", {"a": "b", "b": "c", "aa": "x", "a+": r"\1"}), r"\1xb")
+
     def test_export_does_not_disguise_raw_transcript_as_notes(self):
         folder = Path(self.rec_dir)/"meeting"
         folder.mkdir()
@@ -456,6 +513,71 @@ class ServerIntegrationTests(unittest.TestCase):
         with patch.object(server.LiveSession, "start"):
             result = self._json("/api/session/start", {"title": "评审", "review_framework": "project"})
             self.assertNotIn("framework", result["state"]["review"])
+
+    def test_new_recording_while_previous_notes_are_in_progress(self):
+        generating, finish, saved = threading.Event(), threading.Event(), threading.Event()
+        process = server.LiveSession._post_process
+
+        def process_and_signal(session):
+            try:
+                process(session)
+            finally:
+                saved.set()
+
+        def fake_start(session):
+            session.session_id, session.session_dir = server.create_session_directory(
+                session.out_root, session.session_id)
+            session.recorder = Mock(tracks={})
+            session._save_sidecar()
+
+        def wait_for_notes(client, rows, **kwargs):
+            generating.set()
+            if not finish.wait(10):
+                raise RuntimeError("Timed out waiting for the second recording")
+            return {"overview": rows[0]["text"]}
+
+        def conflict(path, body):
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                self._req(path, body)
+            self.assertEqual(err.exception.code, 409)
+
+        rows = [{"speaker": "A", "text": "First meeting", "start": 0, "end": 1}]
+        with patch.object(server.LiveSession, "start", fake_start), \
+                patch.object(server.LiveSession, "_post_process", process_and_signal), \
+                patch.object(transcribe, "process_session", return_value={"utterances": rows}), \
+                patch.object(common, "LLMClient", return_value=Mock(enabled=True)), \
+                patch.object(insights, "structured_summary", side_effect=wait_for_notes):
+            first = self._json("/api/session/start", {"title": "A"})["state"]["id"]
+            conflict("/api/session/new", {})
+            self._json("/api/session/stop", {"session_id": first})
+            try:
+                self.assertTrue(generating.wait(3))
+                conflict("/api/session/stop", {"session_id": first})
+                self._json("/api/session/new", {"session_id": first})
+                self.assertIsNone(self._json("/api/state")["state"])
+                second = self._json("/api/session/start", {"title": "B"})["state"]["id"]
+                self.assertNotEqual(first, second)
+                self.assertIn(first, self._json("/api/state")["processing"])
+                history = {s["id"]: s for s in self._json("/api/sessions")["sessions"]}
+                self.assertTrue(history[first]["processing"])
+                self.assertFalse(history[second]["processing"])
+                self.assertTrue(self._json("/api/sessions/" + first)["session"]["job"]["running"])
+                conflict("/api/sessions/" + first + "/delete", {})
+                conflict("/api/session/stop", {"session_id": first})
+                with self.assertRaises(ValueError):
+                    server.start_job(first, lambda _: None)
+            finally:
+                finish.set()
+                self.assertTrue(saved.wait(3))
+            state = self._json("/api/state")
+            self.assertNotIn(first, state["processing"])
+            self.assertTrue(state["state"]["recording"])
+            self.assertEqual(state["state"]["id"], second)
+            self.assertIsNone(self._json("/api/sessions/" + second)["session"]["summary"])
+            detail = self._json("/api/sessions/" + first)["session"]
+            self.assertTrue(detail["job"]["done"])
+            self.assertTrue(detail["job"]["notes_generated"])
+            self.assertEqual(detail["summary"]["overview"], "First meeting")
 
     def test_upload_document_read_back_and_retry(self):
         def upload(name, data, mime="application/octet-stream"):

@@ -58,6 +58,40 @@ def slug(key):
     return hashlib.sha256(key.encode()).hexdigest()[:24]
 
 
+def _live_terms(text):
+    filler = (r"有哪些相关记录|关于|这个|那个|我们|你们|他们|问题|一下|现在|什么|怎么样|怎么|有没有|没有|可以|需要|确认|"
+              r"继续|讨论|还是|上次|今天|目前|是否|已经|结果|情况|时候|好的|谢谢|大家|解决了吗|有结论了吗|有进展吗|是的|没错|收到|明白")
+    stop = set("the and was are for this that have has can could how what when with did our about from any update "
+               "please do we know is it yet of in to yes ok okay thanks".split())
+    return {t for t in terms(re.sub(filler, " ", text)) if len(t) >= 2 and t not in stop}
+
+
+def live_question(recent, summary="", newer=0):
+    """Use the copilot's contextual question while it still describes the current turn."""
+    turns = [line.strip()[-140:] for line in recent if line.strip()]
+    anchor = next((line for line in reversed(turns) if _live_terms(line)), "")
+    if not anchor:
+        return ""
+    if summary.endswith(("?", "？")) and newer < len(recent):
+        # New speech can arrive while the model is working. Don't keep an old topic.
+        context = _live_terms(anchor if newer else " ".join(turns))
+        shared = _live_terms(summary) & context
+        if shared and (not newer or len(shared) * 3 >= len(context)):
+            return summary
+    last = turns[-1]
+    if last.endswith(("?", "？")):
+        # A follow-up can include only an addressee and a reference to an earlier issue.
+        if re.search(r"上次|那个问题|这件事|\b(?:it|that|this)\b", last, re.I) and len(_live_terms(last)) < 3:
+            anchor = next((line for line in reversed(turns[:-1]) if _live_terms(line)), anchor)
+        if anchor == last:
+            return last
+        return f"{anchor[:100]} {last[:100]}"
+    text = anchor.rstrip("。.!！")
+    if re.search(r"[\u3400-\u9fff]", text):
+        return f"关于「{text}」，有哪些相关记录？"
+    return f"What do we know about “{text}”?"
+
+
 def learn(client, rows, topics, enabled):
     batches, batch, size = [], [], 0
     limit = max(200, client.max_input_chars - 1000)
@@ -561,14 +595,8 @@ class MeetingWiki:
         """Retrieve prior evidence, anchored to the latest substantive turn."""
         if self.mode == "off":
             return []
-        filler = r"这个|那个|我们|你们|他们|问题|一下|现在|什么|怎么样|怎么|有没有|没有|可以|需要|确认|继续|讨论|还是|上次|今天|目前|是否|已经|结果|情况|时候|好的|谢谢|大家"
-        stop = set("the and was are for this that have has can could how what when with did our about from any update please".split())
-
-        def keywords(text):
-            return {t for t in terms(re.sub(filler, " ", text)) if len(t) >= 2 and t not in stop}
-
         recent = [t.strip()[-220:] for t in recent[-3:] if t.strip()]
-        anchor = next(filter(bool, map(keywords, reversed(recent))), set())
+        anchor = next(filter(bool, map(_live_terms, reversed(recent))), set())
         if not anchor:
             return []
         hits = self.search(" ".join(recent)[-350:], limit=16)
@@ -579,7 +607,7 @@ class MeetingWiki:
             text = hit.get("finding") or hit["text"]
             if not text.strip() or text.rstrip().endswith(("?", "？")):
                 continue
-            matches = anchor & keywords(text)
+            matches = anchor & _live_terms(text)
             if len(matches) < 2 and not any(t.isascii() and len(t) >= 3 for t in matches):
                 continue
             sources = []

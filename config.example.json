@@ -50,6 +50,7 @@
   },
 
   "hotwords": [],
+  "replacements": {},
 
   "speakers": {
     "mic_label": "Me",

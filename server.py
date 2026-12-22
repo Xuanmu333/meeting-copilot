@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import io
 import voice_profiles as voices
 import json
@@ -21,6 +22,7 @@ import time
 import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import BinaryIO
 
 from common import (BASE_DIR, LLMClient, llm_ready, model_error_message, check_models_status, ensure_com,
@@ -29,7 +31,7 @@ from common import (BASE_DIR, LLMClient, llm_ready, model_error_message, check_m
 from common import realtime_backend
 from meeting_notes import save_notes
 from llm_providers import apply_environment, public_catalog, select_connection
-from meeting_wiki import MeetingWiki
+from meeting_wiki import MeetingWiki, atomic, live_question
 from session_manager import LiveSession, create_session_directory, initials_of, level_pct
 from cloud_transcribe import api_key as transcription_key
 
@@ -40,6 +42,47 @@ AUDIO_EXT = (".wav", ".mp3", ".m4a", ".ogg")
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # Legacy Base64 imports
 MAX_AUDIO_BYTES = 4 * 1024**3
 MAX_ATTACH_BYTES = 25 * 1024 * 1024   # 25 MB 上限（会议附件）
+
+
+def parse_hotwords(data: bytes) -> list[str]:
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            text = data.decode("gb18030")
+        except UnicodeDecodeError:
+            raise ValueError("Save the CSV as UTF-8 or GB18030.") from None
+    if "\0" in text:
+        raise ValueError("Choose a text CSV saved as UTF-8 or GB18030.")
+    headers = {"word", "words", "hotword", "hotwords", "hot word", "term", "keyword", "热词", "词条", "关键词", "术语"}
+    words = {}
+    first, column = True, None
+    try:
+        for row in csv.reader(io.StringIO(text, newline=""), strict=True, skipinitialspace=True):
+            if not any(v.strip() for v in row):
+                continue
+            if first:
+                first = False
+                column = next((i for i, v in enumerate(row) if v.strip().lower() in headers), None)
+                if column is not None:
+                    continue
+            for cell in (row if column is None else row[column:column + 1]):
+                word = cell.strip()
+                if len(word) > 128 or not word.isprintable():
+                    raise ValueError("Use one term per cell, up to 128 characters.")
+                if word:
+                    words[word] = None
+    except csv.Error:
+        raise ValueError("Invalid CSV. Check quotes and commas.") from None
+    if not words:
+        raise ValueError("No hot words found in this CSV.")
+    return list(words)
+
+
+def validate_replacement(old, new):
+    if any(not isinstance(v, str) or not v or v != v.strip() or len(v) > 128
+           or not v.isprintable() for v in (old, new)) or old == new:
+        raise ValueError("Enter two different terms, each up to 128 characters.")
 
 
 # ------------------------------------------------------------------ 全局状态
@@ -144,7 +187,13 @@ class App:
                 put("speakers", k, spk[k])
 
         if "hotwords" in patch and isinstance(patch["hotwords"], list):
-            raw["hotwords"] = [str(w).strip() for w in patch["hotwords"] if str(w).strip()]
+            raw["hotwords"] = list(dict.fromkeys(str(w).strip() for w in patch["hotwords"] if str(w).strip()))
+        if "replacements" in patch:
+            if not isinstance(patch["replacements"], dict):
+                raise ValueError("Invalid replacement dictionary.")
+            for old, new in patch["replacements"].items():
+                validate_replacement(old, new)
+            raw["replacements"] = patch["replacements"]
 
         ui = patch.get("ui") or {}
         for k in ("subtitle", "font_size", "auto_summary"):
@@ -158,7 +207,7 @@ class App:
         self.reload_cfg()
         if session_key:
             self.cfg["_transcription_session_key"] = session_key
-        if self.session and llm:
+        if self.session and not self.session.ended_at and llm:
             self.session.update_llm(self.cfg["llm"], llm.get("live_insights"))
         return raw
 
@@ -259,8 +308,46 @@ def _rewrite_transcript_md(d: str, utts: list[dict], sj: dict | None = None) -> 
     lines = ["# 会议文字稿", "", f"- 会议：{title}", f"- 时间：{started_at}", ""]
     for u in utts:
         lines.append(f"[{fmt_ts(u['start'])}] **{u['speaker']}**：{u['text']}")
-    with open(os.path.join(d, "transcript.md"), "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+    atomic(Path(d) / "transcript.md", "\n".join(lines) + "\n")
+
+
+def replace_in_session(sid, old, new, remember, live):
+    validate_replacement(old, new)
+    with APP.lock:
+        session = APP.session
+        active = session is not None and not session.ended_at
+        if live != (active and session.session_id == sid):
+            raise ValueError("Meeting changed. Open the transcript and try again.")
+        if APP.jobs.get(sid, {}).get("running"):
+            raise ValueError("Wait for this transcript to finish processing.")
+        if live:
+            with session._lock:
+                rows = list(session.utterances)
+        else:
+            directory = _session_dir(sid)
+            path = Path(directory) / "transcript.json"
+            doc = _read_json(path) if path.exists() else {"utterances": _utterances_of(directory)}
+            if not doc or not isinstance(doc.get("utterances"), list):
+                raise ValueError("Could not read the transcript.")
+            rows = doc["utterances"]
+        count = sum(row["text"].count(old) for row in rows)
+        if not count:
+            raise ValueError("No exact matches. Select text within a single speech segment.")
+        if not live:
+            for row in rows:
+                row["text"] = row["text"].replace(old, new)
+            atomic(path, json.dumps(doc, ensure_ascii=False, indent=2))
+            _rewrite_transcript_md(directory, rows)
+        saved = APP.cfg.get("replacements", {})
+        if remember:
+            saved = {**saved, old: new}
+            APP.save_cfg({"replacements": saved})
+        if live:
+            session.update_replacements(saved, old, new, remember)
+            return {"count": count, "state": session.snapshot()}
+        if active and remember:
+            session.update_replacements(saved)
+        return {"count": count, "session": session_detail(sid)}
 
 
 def session_meta(d: str) -> dict:
@@ -286,6 +373,7 @@ def session_meta(d: str) -> dict:
     if source == "Local recording" and any("Teams" in x for x in devices):
         source = "Microsoft Teams"
     attachments = _attachments_of(d, name)
+    job = APP.jobs.get(name, {})
     return {
         "id": name,
         "dir": d,
@@ -298,6 +386,8 @@ def session_meta(d: str) -> dict:
         "utterance_count": len(utts),
         "has_transcript": bool(utts),
         "has_summary": struct is not None,
+        "processing": bool(job.get("running")),
+        "processing_error": bool(job.get("error")),
         "attachment_count": len(attachments),
         "language": sj.get("language") or APP.cfg.get("asr", {}).get("language", "auto"),
         "source": source,
@@ -368,8 +458,7 @@ def session_detail(sid: str) -> dict:
         "attachments": _attachments_of(d, sid),
         "markers": sj.get("markers", []),
         "speaker_names": names,
-        "job": (APP.session.post if APP.session and APP.session.session_id == sid
-                and APP.session.post.get("running") else APP.jobs.get(sid)),
+        "job": APP.jobs.get(sid),
         "pending_notes": _read_json(os.path.join(d, "notes-pending.json")),
     })
     return m
@@ -497,8 +586,8 @@ def _save_import(d, filename, ext, base_title, raw, size):
 
 def start_job(sid: str, fn):
     with APP.lock:
-        if APP.session and APP.session.session_id == sid and APP.session.post.get("running"):
-            raise ValueError("Automatic processing is still running.")
+        if APP.session and APP.session.session_id == sid and not APP.session.ended_at:
+            raise ValueError("Finish this recording before processing it.")
         if APP.jobs.get(sid, {}).get("running"):
             raise ValueError("This meeting is already processing.")
         APP.jobs[sid] = {"running": True, "progress": "Preparing…", "done": False, "error": None}
@@ -716,14 +805,31 @@ class Handler(BaseHTTPRequestHandler):
                                        "suggestion": suggestion, "multiple": len(clips) > 1,
                                        "enough": len(raw) >= 160000 + 44})
                 if path == "/api/voices/enroll":
-                    if payload.get("consent") is not True or not APP.cfg["diarization"].get("recognize_profiles"):
-                        return self._err("Enable identification and confirm permission first.", 403)
-                    voices.enroll(APP.cfg, payload.get("name", ""), base64.b64decode(payload.get("audio", ""), validate=True))
+                    with APP.lock:
+                        enabled = APP.cfg["diarization"].get("recognize_profiles")
+                        if payload.get("consent") is not True or (not enabled and payload.get("enable_identification") is not True):
+                            return self._err("Enable identification and confirm permission first.", 403)
+                        voices.enroll(APP.cfg, payload.get("name", ""), base64.b64decode(payload.get("audio", ""), validate=True))
+                        if not enabled:
+                            # Invalid or mixed samples must never turn on identification.
+                            try:
+                                APP.save_cfg({"diarization": {"recognize_profiles": True}})
+                            except OSError:
+                                return self._err("Voiceprint saved. Enable identification in Settings → Speakers.", 500)
                 elif path == "/api/voices/delete":
                     voices.remove(payload.get("id"))
                 elif path != "/api/voices/list":
                     return self._err("Not found", 404)
                 return self._json({"profiles": voices.profiles()})
+            if path == "/api/hotwords/preview":
+                size = int(self.headers.get("Content-Length") or 0)
+                if self.headers.get_content_type() != "application/octet-stream" or not 0 < size <= 1024**2:
+                    self.close_connection = True
+                    return self._err("Choose a non-empty CSV file up to 1 MB.")
+                data = self.rfile.read(size)
+                if len(data) != size:
+                    return self._err("Incomplete CSV upload.")
+                return self._json({"hotwords": parse_hotwords(data)})
             if path == "/api/wiki/materials/upload":
                 filename = urllib.parse.parse_qs(u.query).get("filename", [""])[0]
                 if not filename.lower().endswith((".md", ".markdown", ".txt")) or any(c in filename for c in ("/", "\\", "\x00", "\r", "\n")):
@@ -746,6 +852,15 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
             if path.startswith("/api/"):
                 self._trace(f"POST {path}")
+                if path.startswith("/api/session/") and path != "/api/session/references":
+                    # Serialize recorder controls, never the background processing itself.
+                    with APP.lock:
+                        session = APP.session
+                        if body.get("session_id") and (not session or session.session_id != body["session_id"]):
+                            return self._err("The meeting has changed. Please refresh.", 409)
+                        if session and session.ended_at and path not in ("/api/session/start", "/api/session/new"):
+                            return self._err("This meeting has ended.", 409)
+                        return self._api_post(path, body)
                 return self._api_post(path, body)
             self._err("not found", 404)
         except FileNotFoundError as e:
@@ -873,6 +988,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/bootstrap":
             from voice_record import list_devices, pick_default
             loopbacks, mics = list_devices()
+            session = APP.session
             llm = APP.cfg.get("llm", {})
             asr = APP.cfg.get("asr", {})
             rt = APP.cfg.get("realtime", {})
@@ -895,7 +1011,7 @@ class Handler(BaseHTTPRequestHandler):
                        "font_size": ui.get("font_size", 15),
                        "auto_summary": ui.get("auto_summary", True) is not False},
                 "models": check_models_status(APP.cfg),
-                "state": APP.session.snapshot() if APP.session else None,
+                "state": session.snapshot() if session else None,
                 "sessions": list_sessions(),
                 "trash_count": len(list_trash()),
                 "output_dir": APP.out_root(),
@@ -930,9 +1046,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/state":
             since = int((qs.get("since") or ["0"])[0])
-            if APP.session is None:
-                return self._json({"ok": True, "state": None})
-            return self._json({"ok": True, "state": APP.session.snapshot(since)})
+            session = APP.session
+            processing = {sid: job["progress"] for sid, job in APP.jobs.copy().items() if job["running"]}
+            return self._json({"ok": True, "state": session.snapshot(since) if session else None,
+                               "processing": processing})
 
         if path == "/api/sessions":
             q = (qs.get("q") or [""])[0]
@@ -1033,6 +1150,7 @@ class Handler(BaseHTTPRequestHandler):
             "speakers": {"mic_label": cfg.get("speakers", {}).get("mic_label", "Me"),
                          "remote_prefix": cfg.get("speakers", {}).get("remote_prefix", "Speaker ")},
             "hotwords": cfg.get("hotwords", []),
+            "replacements": cfg.get("replacements", {}),
             "ui": cfg.get("ui", {"subtitle": True, "font_size": 15, "auto_summary": True}),
             "info": {"models_size_gb": round(size / (1024 ** 3), 2),
                      "models": check_models_status(cfg),
@@ -1086,13 +1204,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("The meeting has ended or changed.")
             wiki = self.server.wiki()
             policy = wiki.policy
+            scope = wiki.scope_id(policy)
             with session._lock:
-                recent = [u["text"] for u in session.utterances[-3:]]
+                recent = [u["text"] for u in session.utterances[-12:]]
                 count = len(session.utterances)
-            hits = wiki.live_references(recent, session.session_id)
-            if APP.session is not session or session.ended_at or wiki.policy != policy:
+                insights = dict(session.insights)
+                cfg = session.cfg
+            summary = insights.get("knowledge_question", "") if insights.get("question_scope", scope) == scope else ""
+            newer = count - insights.get("question_count", 0)
+            question = live_question(recent, summary, newer) if policy["mode"] != "off" else ""
+            hits = wiki.live_references([question], session.session_id) if question else []
+            if APP.session is not session or session.ended_at or wiki.policy != policy or cfg is not session.cfg:
                 return self._err("Meeting or knowledge settings changed. Refresh to try again.")
-            return self._json({"hits": hits, "count": count, "scope": wiki.scope_id(policy)})
+            return self._json({"question": question, "hits": hits, "count": count, "scope": scope})
 
         if path == "/api/wiki/search":
             hits = self.server.wiki().search(str(body.get("query") or ""), str(body.get("kind") or ""), limit=50)
@@ -1147,8 +1271,6 @@ class Handler(BaseHTTPRequestHandler):
             topic = body.get("topic")
             if topic is not None and (not isinstance(topic, str) or len(topic) > 200):
                 return self._err("Topic can be up to 200 characters.")
-            if body.get("session_id") and body["session_id"] != APP.session.session_id:
-                return self._err("The meeting has changed. Please refresh.")
             started = APP.session.refresh_insights(topic.strip() if topic is not None else None)
             return self._json({"ok": True, "started": started, "state": APP.session.snapshot()})
 
@@ -1171,14 +1293,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "state": APP.session.snapshot()})
 
         if path == "/api/session/stop":
-            if APP.session is None:
-                return self._err("No meeting in progress.")
+            if APP.session is None or APP.session.ended_at:
+                return self._err("No meeting in progress.", 409)
             d = APP.session.stop()
+            # The worker owns this status even after a new recording replaces APP.session.
+            APP.jobs[APP.session.session_id] = APP.session.post
             APP.last_session_dir = d
             return self._json({"ok": True, "dir": d, "state": APP.session.snapshot()})
 
         if path == "/api/session/new":
-            if APP.session and (not APP.session.ended_at or APP.session.post["running"]):
+            if APP.session and not APP.session.ended_at:
                 return self._err("Finish the current meeting first.", 409)
             APP.session = None
             return self._json({"ok": True})
@@ -1201,6 +1325,14 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, RuntimeError) as e:
                 return self._err(str(e))
             return self._json({"ok": True, "session": det})
+
+        m = re.match(r"^/api/sessions/([^/]+)/replace$", path)
+        if m:
+            result = replace_in_session(m.group(1), body.get("old"), body.get("new"),
+                                        body.get("remember") is True, body.get("live") is True)
+            if "session" in result:
+                self.server.wiki_wakeup.set()
+            return self._json({"ok": True, **result})
 
         m = re.match(r"^/api/sessions/([^/]+)/process$", path)
         if m:
@@ -1339,18 +1471,18 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/sessions/([^/]+)/delete$", path)
         if m:
             sid = m.group(1)
-            try:
-                d = _session_dir(sid)
-            except (FileNotFoundError, ValueError):
-                return self._err("Meeting not found.", 404)
-            if (APP.jobs.get(sid, {}).get("running") or
-                    (APP.session and APP.session.session_id == sid and
-                     (not APP.session.ended_at or APP.session.post["running"]))):
-                return self._err("Wait for recording and processing to finish before deleting.", 409)
-            trash = os.path.join(APP.out_root(), ".trash")
-            os.makedirs(trash, exist_ok=True)
-            dst = os.path.join(trash, f"{sid}-{time.strftime('%H%M%S')}")
-            shutil.move(d, dst)
+            with APP.lock:
+                try:
+                    d = _session_dir(sid)
+                except (FileNotFoundError, ValueError):
+                    return self._err("Meeting not found.", 404)
+                if (APP.jobs.get(sid, {}).get("running") or
+                        (APP.session and APP.session.session_id == sid and not APP.session.ended_at)):
+                    return self._err("Wait for recording and processing to finish before deleting.", 409)
+                trash = os.path.join(APP.out_root(), ".trash")
+                os.makedirs(trash, exist_ok=True)
+                dst = os.path.join(trash, f"{sid}-{time.strftime('%H%M%S')}")
+                shutil.move(d, dst)
             self.server.wiki_wakeup.set()
             return self._json({"ok": True, "moved_to": dst})
 
@@ -1529,7 +1661,10 @@ class Handler(BaseHTTPRequestHandler):
         # ---- 设置
         if path == "/api/settings":
             with APP.lock:
-                APP.save_cfg(body.get("settings") or {})
+                patch = body.get("settings") or {}
+                APP.save_cfg(patch)
+                if "replacements" in patch and APP.session and not APP.session.ended_at:
+                    APP.session.update_replacements(APP.cfg["replacements"])
             self.server.wiki_wakeup.set()
             return self._json({"ok": True, "settings": self._settings_payload()})
 

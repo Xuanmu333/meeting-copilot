@@ -140,3 +140,11 @@ class RecoveryTests(unittest.TestCase):
             vector = np.array([.6,.8],np.float32)
             self.assertIsNone(voices.identify(cfg, vector))
             self.assertEqual(voices.identify(cfg, vector, suggest=True), "Test")
+            borderline = np.array([.75, np.sqrt(1-.75**2)], np.float32)
+            self.assertEqual(voices.identify(cfg, borderline), "Test")
+            self.assertIsNone(voices.identify(cfg, borderline, short=True))
+            labels = {0: "A", 1: "B"}
+            with patch.object(voices, "extractor"), patch.object(voices, "embedding") as encode:
+                voices.reconcile(cfg, np.zeros(160000), [(0, 4, 0), (3, 6, 1)], labels, False)
+            encode.assert_not_called()
+            self.assertEqual(labels, {0: "A", 1: "B"})

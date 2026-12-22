@@ -436,7 +436,8 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         a16 = read_track(path)
         if mix or cfg.get("asr", {}).get("cloud_refine"):
             loaded[name] = (a16, 16000)
-        if name == "mic" and not cfg.get("diarization", {}).get("diarize_mic", False):
+        single_mic = name == "mic" and not cfg.get("diarization", {}).get("diarize_mic", False)
+        if single_mic:
             diar, label_map, default_label = [], {}, mic_label
         else:
             say(f"Identifying speakers on {name} track…")
@@ -473,6 +474,15 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
             LOG.warning("音轨 %s 没有识别出内容", name)
             continue
 
+        if single_mic and cfg.get("diarization", {}).get("recognize_profiles"):
+            # A personal microphone still needs name matching, without splitting it into speakers.
+            turns = [(seg["start"], seg["end"], 0) for seg in segs]
+            labels = {0: mic_label}
+            try:
+                voices.reconcile(cfg, a16, turns, labels, allow_merge=False)
+                default_label = labels[0]
+            except Exception as exc:
+                LOG.warning("Using microphone label: %s", exc)
         pauses = (meta.get("tracks", {}).get(name, {}) or {}).get("pauses") if not single_file else None
         utts = build_utterances(segs, diar, label_map, default_label, pauses)
         for u in utts:
@@ -499,6 +509,11 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         n = correct_terms(client, all_utts, hotwords)
         say(f"Hotword correction: {n} fixes")
 
+    # Explicit substitutions take precedence over optional AI correction.
+    if cfg.get("replacements"):
+        from common import replace_terms
+        for u in all_utts:
+            u["text"] = replace_terms(u["text"], cfg["replacements"])
     say("Writing transcript…")
     transcript_path = os.path.join(session_dir, "transcript.md")
     atomic(Path(session_dir) / "transcript.json", json.dumps(
