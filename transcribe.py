@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import multiprocessing
 from pathlib import Path
 import wave
 from meeting_wiki import atomic
@@ -104,10 +105,55 @@ def run_asr(engine, audio16: np.ndarray) -> list[dict]:
 
 # ------------------------------------------------------------------ 说话人分离
 
-def diarize(audio16: np.ndarray, cfg: dict, num_speakers: int) -> list[tuple[float, float, int]]:
-    import sherpa_onnx
+def diarize(path: str, cfg: dict, num_speakers: int, progress=None) -> list[tuple[float, float, int]]:
+    # sherpa's native call can hold the GIL for an entire track. Spawn on both
+    # platforms so the HTTP server and the next recording can keep running.
+    ctx = multiprocessing.get_context("spawn")
+    receive, send = ctx.Pipe(duplex=False)
+    worker = ctx.Process(target=_diarize_worker, daemon=True,
+                         args=(path, cfg.get("diarization", {}), num_speakers, send))
+    with receive, send:
+        worker.start()
+        send.close()
+        try:
+            while True:
+                kind, value = receive.recv()
+                if kind == "result":
+                    return value
+                if kind == "error":
+                    raise RuntimeError(f"Speaker identification failed: {value}")
+                if progress:
+                    progress(value)
+        except EOFError:
+            raise RuntimeError("Speaker identification stopped unexpectedly.") from None
+        finally:
+            worker.join(timeout=2)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join()
+            worker.close()
 
-    d = cfg.get("diarization", {})
+
+def _diarize_worker(path, settings, speakers, out):
+    # The WAV stays on disk. Never pickle hours of samples or the AI configuration.
+    last = -1
+
+    def report(done, total):
+        nonlocal last
+        if total and done * 100 // total > last:
+            last = done * 100 // total
+            out.send(("progress", (done, total)))
+        return 0
+
+    with out:
+        try:
+            segments = _identify_speakers(read_track(path), settings, speakers, report)
+            out.send(("result", segments))
+        except Exception as exc:
+            out.send(("error", str(exc)))
+
+
+def _identify_speakers(audio16, d, num_speakers, report):
     if d.get("community"):
         import torch
         from pyannote.audio import Pipeline
@@ -124,10 +170,15 @@ def diarize(audio16: np.ndarray, cfg: dict, num_speakers: int) -> list[tuple[flo
         LOG.warning("说话人模型缺失（先跑 python setup_models.py），该轨按单说话人处理")
         return []
 
+    import sherpa_onnx
     threads = int(d.get("num_threads", 4))
+    segmentation = sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=seg_model)
+    if hasattr(segmentation, "window_shift_ratio"):
+        # Keep 75% overlap and cluster the whole track together.
+        segmentation.window_shift_ratio = 0.25
     config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
         segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
-            pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=seg_model),
+            pyannote=segmentation,
             num_threads=threads, provider="cpu",
         ),
         embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(
@@ -142,7 +193,10 @@ def diarize(audio16: np.ndarray, cfg: dict, num_speakers: int) -> list[tuple[flo
     if need_sr != 16000:
         LOG.warning("分离模型要求 %d Hz，音频按 %d Hz 处理", need_sr, 16000)
     t0 = time.time()
-    result = sd.process(audio16)
+    if hasattr(segmentation, "window_shift_ratio"):
+        result = sd.process(audio16, callback=report)
+    else:
+        result = sd.process(audio16)
     segs = [(float(s.start), float(s.end), int(s.speaker)) for s in result.sort_by_start_time()]
     LOG.info("说话人分离：%d 段 / %d 人，用时 %.1fs", len(segs), result.num_speakers, time.time() - t0)
     return segs
@@ -421,10 +475,7 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         if not tracks:
             raise RuntimeError("No audio tracks to process in this meeting folder")
 
-    say("Loading speech engine…")
-    engine = create_engine(cfg, backend, model_override)
-    if hasattr(engine, "set_prompt"):
-        engine.set_prompt(prompt)
+    engine = None
     all_utts: list[dict] = []
     caches = []
     loaded: dict[str, tuple[np.ndarray, int]] = {}
@@ -433,27 +484,42 @@ def process_session(cfg: dict, target: str, *, backend: str | None = None,
         if not os.path.exists(path):
             LOG.warning("音轨不存在，跳过：%s", path)
             continue
+        single_mic = name == "mic" and not cfg.get("diarization", {}).get("diarize_mic", False)
+        if not single_mic:
+            say(f"Identifying speakers on {name} track…")
+
+            def report(counts):
+                done, total = counts
+                if progress:
+                    progress(f"Identifying speakers on {name} track · {done}/{total} voice windows"
+                             if done < total else f"Grouping speakers on {name} track…")
+
+            diar = diarize(path, cfg, num_speakers, report)
         a16 = read_track(path)
         if mix or cfg.get("asr", {}).get("cloud_refine"):
             loaded[name] = (a16, 16000)
-        single_mic = name == "mic" and not cfg.get("diarization", {}).get("diarize_mic", False)
         if single_mic:
             diar, label_map, default_label = [], {}, mic_label
         else:
-            say(f"Identifying speakers on {name} track…")
-            diar = diarize(a16, cfg, num_speakers)
             # 按首次出现顺序命名：A/B/C…
             order: dict[int, str] = {}
             for _s, _e, spk in sorted(diar, key=lambda x: x[0]):
                 if spk not in order:
                     order[spk] = voices.label("Mic " if name == "mic" else remote_prefix, len(order))
             if diar and (len(order) > 1 or cfg["diarization"].get("recognize_profiles")):
+                say(f"Matching speakers on {name} track…")
                 try:
                     voices.reconcile(cfg, a16, diar, order, allow_merge=num_speakers <= 0)
                 except Exception as exc:
                     LOG.warning("Using original speaker clusters: %s", exc)
             label_map = order
             default_label = f"{remote_prefix}?" if diar else (remote_prefix.strip() or remote_prefix)
+
+        if engine is None:
+            say("Loading speech engine…")
+            engine = create_engine(cfg, backend, model_override)
+            if hasattr(engine, "set_prompt"):
+                engine.set_prompt(prompt)
 
         # Qwen returns one timestamp per segment. Never combine successive
         # speakers into one input and assign all their words to its midpoint.

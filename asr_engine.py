@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import os
+import threading
 
 import numpy as np
 
@@ -105,6 +106,11 @@ class BaseEngine:
 
 
 # ------------------------------------------------------------------ Qwen 实时转写
+
+# Transformers temporarily changes how PyTorch creates parameters during
+# from_pretrained. Serialize loads only, never capture or transcription.
+_qwen_load_lock = threading.Lock()
+
 
 class QwenRealtimeEngine(BaseEngine):
     name = "Qwen3-ASR-0.6B"
@@ -321,7 +327,8 @@ def create_engine(cfg: dict, backend: str | None = None,
                   model_override: str | None = None, realtime: bool = False) -> BaseEngine:
     backend = (backend or (realtime_backend(cfg) if realtime else cfg.get("asr", {}).get("backend", "sensevoice"))).lower()
     if backend in ("qwen3-asr-0.6b", "qwen3-asr-1.7b"):
-        return QwenRealtimeEngine(cfg, large=backend == "qwen3-asr-1.7b")
+        with _qwen_load_lock:
+            return QwenRealtimeEngine(cfg, large=backend == "qwen3-asr-1.7b")
     if backend in ("sensevoice", "sense_voice", "sv"):
         return SenseVoiceEngine(cfg, realtime=realtime)
     if backend in ("paraformer", "pf"):

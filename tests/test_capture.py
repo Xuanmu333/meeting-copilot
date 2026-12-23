@@ -1,7 +1,9 @@
 from contextlib import contextmanager, nullcontext
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -12,6 +14,9 @@ import numpy as np
 from session_manager import LiveSession
 import voice_record
 from voice_record import LevelProbe, Track
+
+with patch.dict(os.environ, VOICE_RECORD_CONFIG=str(Path(voice_record.BASE_DIR) / "config.example.json")):
+    import server
 
 
 class StereoInput:
@@ -101,6 +106,48 @@ class TestCapture(unittest.TestCase):
         self.assertIsNone(probe.error)
         self.assertEqual(probe.snapshot(), (0.25, 0.25))
         self.assertEqual(device.closed, 1)
+
+    def test_recording_waits_for_probe_to_close_device(self):
+        device = StereoInput()
+        probe = LevelProbe(device)
+        reading = threading.Event()
+
+        def read():
+            reading.set()
+            probe.stop_evt.wait(3)
+
+        device.on_read = read
+        probe.start()
+        self.addCleanup(probe.join, 3)
+        self.addCleanup(probe.stop)
+        self.assertTrue(reading.wait(2))
+        closed_at_start = []
+        with patch.object(server.APP, "session", None), patch.object(server.APP, "probes", {"42": probe}), \
+                patch("server.LiveSession") as session:
+            session.return_value.start.side_effect = lambda: closed_at_start.append(device.closed)
+            server.Handler._api_post(Mock(), "/api/session/start", {"mic_id": "42"})
+            self.assertEqual(closed_at_start, [1])
+            self.assertFalse(server.APP.probes)
+
+    def test_late_probe_cannot_reopen_recording_device(self):
+        mic = {"id": "42", "obj": object()}
+        with patch.object(server.APP, "session", SimpleNamespace(ended_at=None)), \
+                patch.object(server.APP, "probes", {}), patch("voice_record.list_devices", return_value=([], [mic])), \
+                patch("voice_record.LevelProbe") as probe:
+            server.Handler._api_post(Mock(), "/api/devices/probe/start", {"id": "42"})
+            probe.assert_not_called()
+
+    def test_stuck_probe_has_bounded_wait_and_blocks_device_reuse(self):
+        probe = Mock(spec=LevelProbe)
+        probe.is_alive.return_value = True
+        with patch.object(server.APP, "session", None), patch.object(server.APP, "probes", {"42": probe}), \
+                patch("server.LiveSession") as session:
+            server.Handler._api_post(Mock(), "/api/devices/probe/stop", {})
+            server.Handler._api_post(Mock(), "/api/session/start", {"mic_id": "42"})
+            probe.join.assert_called()
+            self.assertLessEqual(probe.join.call_args.kwargs["timeout"], 2)
+            self.assertIs(server.APP.probes["42"], probe)
+            session.assert_not_called()
 
     def test_missing_explicit_input_does_not_substitute_another_microphone(self):
         other_input = {"id": "42", "name": "Another mic", "obj": object()}

@@ -424,6 +424,8 @@ class ServerIntegrationTests(unittest.TestCase):
             result = self._json("/api/session/references", request)
             self.assertEqual(result["scope"], session.snapshot()["review"]["knowledge_scope"])
             self.assertEqual(result["hits"][0]["sources"][0]["id"], sid)
+            sources = self._json("/api/wiki/sources")["meetings"]
+            self.assertEqual(result["hits"][0]["depends"], {sid: sources[0]["stamp"]})
             wiki.set_mode("off")
             self.assertFalse(self._json("/api/session/references", request)["hits"])
             with self.assertRaises(urllib.error.HTTPError):
@@ -513,6 +515,68 @@ class ServerIntegrationTests(unittest.TestCase):
         with patch.object(server.LiveSession, "start"):
             result = self._json("/api/session/start", {"title": "评审", "review_framework": "project"})
             self.assertNotIn("framework", result["state"]["review"])
+
+    def test_start_and_stop_recording_during_previous_speaker_identification(self):
+        identifying, release = threading.Event(), threading.Event()
+        saved = {title: threading.Event() for title in ("A", "B")}
+        process = server.LiveSession._post_process
+
+        def process_and_signal(session):
+            try:
+                process(session)
+            finally:
+                saved[session.title].set()
+
+        durations = iter((1, 2))
+
+        def capture(track):
+            seconds = next(durations)
+            Path(track.path).write_bytes(_make_wav_bytes(seconds))
+            track.frames_written = seconds * track.sr
+
+        def diarize(path, *args, **kwargs):
+            with wave.open(path) as track:
+                duration = track.getnframes() / track.getframerate()
+            if duration == 1:
+                identifying.set()
+                if not release.wait(15):
+                    raise RuntimeError("Second recording did not finish while A was identifying speakers")
+            return [(0, duration, 0)]
+
+        engine = Mock()
+        engine.name = "test"
+        engine.transcribe.side_effect = lambda audio: [
+            dict(start=0, end=len(audio) / 16000, words=[], text=f"{len(audio)} samples")]
+        server.APP.cfg["ui"] = {"auto_summary": False}
+        device = {"id": "test", "obj": object()}
+        options = {"sys_id": "test", "mic_id": "__none__", "realtime": False}
+        with patch.object(voice_record, "list_devices", return_value=([device], [])), \
+                patch.object(voice_record.Track, "prepare"), patch.object(voice_record.Track, "start", capture), \
+                patch.object(voice_record.Track, "stop"), patch.object(transcribe, "diarize", diarize), \
+                patch.object(transcribe, "create_engine", return_value=engine), \
+                patch.object(server.LiveSession, "_post_process", process_and_signal):
+            first = self._json("/api/session/start", dict(options, title="A"))["state"]["id"]
+            self._json("/api/session/stop", {"session_id": first})
+            try:
+                self.assertTrue(identifying.wait(3))
+                self.assertIn("Identifying speakers", self._json("/api/state")["processing"][first])
+                self._json("/api/session/new", {"session_id": first})
+                second = self._json("/api/session/start", dict(options, title="B"))["state"]
+                self.assertNotEqual(first, second["id"])
+                self.assertTrue(second["recording"])
+                self.assertEqual(second["tracks"]["sys"]["seconds"], 2)
+                stopped = self._json("/api/session/stop", {"session_id": second["id"]})["state"]
+                self.assertFalse(stopped["recording"])
+                self.assertEqual(stopped["id"], second["id"])
+                self.assertIn(first, self._json("/api/state")["processing"])
+            finally:
+                release.set()
+                self.assertTrue(saved["A"].wait(3))
+            self.assertTrue(saved["B"].wait(3))
+        for sid, expected in [(first, "16000 samples"), (second["id"], "32000 samples")]:
+            detail = self._json("/api/sessions/" + sid)["session"]
+            self.assertIsNone(detail["job"]["error"])
+            self.assertEqual(detail["utterances"][0]["text"], expected)
 
     def test_new_recording_while_previous_notes_are_in_progress(self):
         generating, finish, saved = threading.Event(), threading.Event(), threading.Event()

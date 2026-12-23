@@ -31,7 +31,7 @@ from common import (BASE_DIR, LLMClient, llm_ready, model_error_message, check_m
 from common import realtime_backend
 from meeting_notes import save_notes
 from llm_providers import apply_environment, public_catalog, select_connection
-from meeting_wiki import MeetingWiki, atomic, live_question
+from meeting_wiki import MeetingWiki, atomic, live_question, slug
 from session_manager import LiveSession, create_session_directory, initials_of, level_pct
 from cloud_transcribe import api_key as transcription_key
 
@@ -96,6 +96,18 @@ class App:
         self.last_session_dir: str | None = None
         self.jobs: dict[str, dict] = {}   # session_id -> 后台任务状态
         self.lock = threading.Lock()
+
+    def stop_probes(self, dev_id=None) -> bool:
+        """调用方持有 probe_lock。所有设备共用两秒，超时保留探针，防止重复打开。"""
+        probes = {k: p for k, p in self.probes.items() if dev_id is None or k == dev_id}
+        for probe in probes.values():
+            probe.stop()
+        deadline = time.monotonic() + 2
+        for key, probe in probes.items():
+            probe.join(timeout=max(0, deadline - time.monotonic()))
+            if not probe.is_alive():
+                del self.probes[key]
+        return self.probes.keys().isdisjoint(probes)
 
     # ---- 配置
     def out_root(self) -> str:
@@ -981,7 +993,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "meetings": [
                 {"id": sid, "title": (wiki.material(sid)["title"] if sid in materials else
                  (_read_json(wiki.root / sid / "session.json", {}) or {}).get("title") or sid),
-                 "included": sid not in excluded} for sid in sorted(available, reverse=True)]})
+                 "included": sid not in excluded, "stamp": slug(json.dumps(available[sid]))}
+                for sid in sorted(available, reverse=True)]})
         if path == "/api/wiki":
             return self._json({"ok": True, **self.server.wiki().status(APP.cfg)})
 
@@ -1227,12 +1240,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("A meeting is already in progress.")
             # 录音前把电平探针全部停掉：同一个设备被两个流同时打开会出问题
             with APP.probe_lock:
-                for p in APP.probes.values():
-                    try:
-                        p.stop()
-                    except Exception:
-                        pass
-                APP.probes.clear()
+                if not APP.stop_probes():
+                    return self._err("Audio input is still closing. Try again in a moment.", 409)
             title = body.get("title") or ""
             topic = body.get("review_topic", "")
             if not isinstance(topic, str) or len(topic) > 200:
@@ -1625,27 +1634,23 @@ class Handler(BaseHTTPRequestHandler):
             dev_id = body.get("id")
             loopbacks, mics = list_devices()
             dev = next((d for d in loopbacks + mics if d["id"] == dev_id), None)
-            with APP.probe_lock:
-                old = APP.probes.pop(dev_id, None)
-                if old is not None:
-                    old.stop()
+            # 设备枚举期间可能已经开始录音，与 /api/session/start 保持相同的加锁顺序。
+            with APP.lock, APP.probe_lock:
+                if APP.session is not None and APP.session.ended_at is None:
+                    return self._err("A meeting is already in progress.", 409)
                 if dev is not None:
+                    if not APP.stop_probes(dev_id):
+                        return self._err("Audio input is still closing. Try again in a moment.", 409)
                     p = LevelProbe(dev["obj"])
                     p.start()
                     APP.probes[dev_id] = p
             return self._json({"ok": True, "found": dev is not None})
 
         if path == "/api/devices/probe/stop":
-            dev_id = body.get("id")
+            dev_id = body.get("id") or None
             with APP.probe_lock:
-                if dev_id:
-                    p = APP.probes.pop(dev_id, None)
-                    if p is not None:
-                        p.stop()
-                else:
-                    for p in APP.probes.values():
-                        p.stop()
-                    APP.probes.clear()
+                if not APP.stop_probes(dev_id):
+                    return self._err("Audio input is still closing. Try again in a moment.", 409)
             return self._json({"ok": True})
 
         if path == "/api/devices/play-test":

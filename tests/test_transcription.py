@@ -1,10 +1,12 @@
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 
@@ -12,7 +14,42 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL = ROOT / "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
 
 
+def _speaker_probe(path, settings, speakers, out):
+    from unittest.mock import patch
+    import transcribe
+
+    def identify(samples, config, count, report):
+        report(1, 2)
+        report(2, 2)
+        return os.getpid(), len(samples), config, count
+
+    with patch.object(transcribe, "_identify_speakers", identify):
+        transcribe._diarize_worker(path, settings, speakers, out)
+
+
 class OfflineTranscriptionTest(unittest.TestCase):
+    def test_separate_speaker_process_reports_progress_and_only_receives_speaker_settings(self):
+        import numpy as np
+        from common import write_wav_float
+        from unittest.mock import patch
+        import transcribe
+        updates = []
+        cfg = {"diarization": {"threshold": 0.5}, "llm": {"unused": True}}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(transcribe, "_diarize_worker", _speaker_probe):
+            path = str(Path(tmp) / "会议 A.wav")
+            write_wav_float(path, np.zeros(48000), 48000)
+            pid, samples, settings, speakers = transcribe.diarize(path, cfg, -1, updates.append)
+        self.assertNotEqual(pid, os.getpid())
+        self.assertEqual((samples, settings, speakers), (16000, cfg["diarization"], -1))
+        self.assertEqual(updates, [(1, 2), (2, 2)])
+        self.assertNotIn(pid, [p.pid for p in multiprocessing.active_children()])
+
+    def test_unreadable_track_reports_worker_failure(self):
+        import transcribe
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "Speaker identification failed"):
+                transcribe.diarize(str(Path(tmp) / "missing.wav"), {}, -1)
+
     @unittest.skipUnless((MODEL / "model.onnx").is_file(), "请先运行 setup_models.py 安装默认模型")
     def test_transcribe_bundled_chinese_sample(self):
         with tempfile.TemporaryDirectory(prefix="meeting test ") as tmp:
@@ -31,6 +68,38 @@ class OfflineTranscriptionTest(unittest.TestCase):
 
 
 class SpeechPipelineTest(unittest.TestCase):
+    def test_live_and_offline_qwen_loads_do_not_overlap(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        from asr_engine import create_engine
+
+        loading, release, live_started, live_loading = (threading.Event() for _ in range(4))
+
+        def load(cfg, large):
+            if large:
+                loading.set()
+                release.wait(5)
+            else:
+                live_loading.set()
+            return large
+
+        def live():
+            live_started.set()
+            return create_engine({"realtime": {"backend": "qwen3-asr-0.6b"}}, realtime=True)
+
+        with patch("asr_engine.QwenRealtimeEngine", load), ThreadPoolExecutor(2) as pool:
+            offline = pool.submit(create_engine, {}, "qwen3-asr-1.7b")
+            self.assertTrue(loading.wait(2))
+            try:
+                realtime = pool.submit(live)
+                self.assertTrue(live_started.wait(2))
+                self.assertFalse(live_loading.wait(.15))
+            finally:
+                release.set()
+            self.assertTrue(offline.result(timeout=2))
+            self.assertFalse(realtime.result(timeout=2))
+            self.assertTrue(live_loading.is_set())
+
     def test_continuous_speech_stays_within_model_limit(self):
         import numpy as np
         from asr_engine import chunk_by_energy

@@ -599,6 +599,10 @@ async function pollState() {
 function renderLive() {
   const st = S.live;
   const idle = $('#live-idle'), run = $('#live-running'), done = $('#live-done');
+  if (!st?.recording && references) {
+    references = null;
+    $('#liveReferences').replaceChildren();
+  }
   if (!st) {
     idle.classList.remove('hidden'); run.classList.add('hidden'); done.classList.add('hidden');
     renderChrome();
@@ -718,10 +722,46 @@ function referenceCard(hit) {
 }
 
 let references;
+function showReferenceTurn(state, question, hits) {
+  const box = $('#liveReferences');
+  const key = question.toLowerCase().replace(/\s+/g, ' ').replace(/[?？]+$/, '').trim();
+  const previous = state.turns.get(key);
+  const answers = hits.length ? hits.map(referenceCard).join('')
+    : '<p class="pane-status">A · No close match in the selected sources.</p>';
+  const html = `<div class="answer-question"><strong>Q</strong><span>${esc(question)}</span></div>${answers}`;
+  if (previous?.html === html) {
+    previous.hits = hits;
+    return;
+  }
+  const follow = box.clientHeight && box.scrollHeight - box.scrollTop - box.clientHeight <= 32;
+  const node = previous?.node || document.createElement('section');
+  node.className = 'answer-turn';
+  node.innerHTML = html;
+  state.turns.set(key, { node, html, question, hits });
+  if (!previous) {
+    state.status.before(node);
+    if (follow) box.scrollTop = node.offsetTop - 14;
+  }
+}
+
+// A new index revision may add sources or revoke evidence behind a saved answer.
+function filterReferenceTurns(state, meetings) {
+  const allowed = new Map(meetings.filter(m => m.included).map(m => [m.id, m.stamp]));
+  for (const [id, turn] of state.turns) {
+    const hits = turn.hits.filter(hit => hit.depends &&
+      Object.entries(hit.depends).every(([sid, stamp]) => allowed.get(sid) === stamp));
+    if (hits.length === turn.hits.length) continue;
+    if (hits.length) showReferenceTurn(state, turn.question, hits);
+    else { turn.node.remove(); state.turns.delete(id); }
+  }
+}
+
 async function renderReferences(st, manual = false) {
+  if (!st?.recording) return;
   const box = $('#liveReferences'), button = $('#refreshReferences');
   const review = st.review || {};
-  const key = JSON.stringify([st.id, review.knowledge_scope, review.knowledge_revision]);
+  const key = JSON.stringify([st.id, review.knowledge_mode, review.knowledge_scope]);
+  const revision = review.knowledge_revision;
   if (review.knowledge_mode === 'unavailable') {
     references = null;
     button.classList.add('hidden');
@@ -729,16 +769,41 @@ async function renderReferences(st, manual = false) {
     return;
   }
   const off = review.knowledge_mode === 'off';
-  if (references?.key !== key) {
-    references = { key, count: 0, next: 0 };
+  const retry = references?.retryAt && (manual || Date.now() >= references.retryAt);
+  if (references?.key !== key || references.revision !== revision || retry) {
+    const prior = references?.key === key ? references : null;
+    const status = prior?.status || document.createElement('p');
+    const state = references = { key, revision, status, turns: prior?.turns || new Map(), count: 0, next: 0 };
     button.classList.toggle('hidden', off);
-    button.disabled = !st.utterance_total;
-    box.innerHTML = off
-      ? '<p class="pane-status">Find related answers in past meetings and imported documents. Local indexing works without an AI model.</p><button type="button" class="btn secondary sm" id="enableIndex">Enable local index</button>'
-      : `<p class="pane-status">${review.auto ? 'The current discussion will appear as a question with answers from your sources.' : 'Auto-refresh is off. Select Refresh to check the latest discussion.'}</p>`;
+    if (off) {
+      box.innerHTML = '<p class="pane-status">Find related answers in past meetings and imported documents. Local indexing works without an AI model.</p><button type="button" class="btn secondary sm" id="enableIndex">Enable local index</button>';
+      return;
+    }
+    if (!prior) {
+      status.className = 'pane-status';
+      box.replaceChildren(status);
+    }
+    if (state.turns.size) {
+      state.busy = button.disabled = true;
+      box.classList.add('checking-sources');
+      const sources = await api('/api/wiki/sources').catch(() => null);
+      if (state !== references) return;
+      state.busy = button.disabled = false;
+      if (!Array.isArray(sources?.meetings)) {
+        state.retryAt = Date.now() + 15000;
+        box.classList.add('sources-unavailable');
+        status.textContent = 'Could not verify knowledge sources. Select Refresh to retry.';
+        return;
+      }
+      filterReferenceTurns(state, sources.meetings);
+    }
+    box.classList.remove('checking-sources', 'sources-unavailable');
+    status.textContent = state.turns.size ? '' : review.auto
+      ? 'The current discussion will appear as a question with answers from your sources.'
+      : 'Auto-refresh is off. Select Refresh to check the latest discussion.';
   }
   const state = references;
-  if (off || state.busy || !st.recording) return;
+  if (off || state.busy || state.retryAt) return;
   button.disabled = !st.utterance_total;
   if (!st.utterance_total || (!manual && (!review.auto || st.paused))) return;
   // The AI summary can arrive after the local lookup, without another utterance.
@@ -747,22 +812,18 @@ async function renderReferences(st, manual = false) {
   state.summary = summary;
   state.busy = button.disabled = true;
   state.next = Date.now() + 6000;
-  if (!state.count) box.innerHTML = '<p class="pane-status">Checking knowledge…</p>';
+  if (!state.turns.size) state.status.textContent = 'Checking knowledge…';
   try {
     const result = await api('/api/session/references', { session_id: st.id });
-    if (state !== references || S.live?.id !== st.id || !S.live.recording || result.scope !== review.knowledge_scope) return;
+    if (state !== references || state.summary !== summary || S.live?.id !== st.id || !S.live.recording || result.scope !== review.knowledge_scope) return;
     // A newer utterance will trigger the next lookup. Keep this result visible meanwhile.
     state.count = result.count;
-    const answers = result.hits.length ? result.hits.map(referenceCard).join('')
-      : '<p class="pane-status">A · No close match in the selected sources.</p>';
-    const html = result.question === undefined ? answers : result.question
-      ? `<div class="answer-question"><strong>Q</strong><span>${esc(result.question)}</span></div>${answers}`
-      : '<p class="pane-status">Waiting for a clear topic in the conversation.</p>';
-    if (state.html !== html) { box.innerHTML = html; box.scrollTop = 0; state.html = html; }
+    const question = result.question?.trim();
+    state.status.textContent = question ? '' : 'Waiting for a clear topic in the conversation.';
+    if (question) showReferenceTurn(state, question, result.hits);
   } catch (e) {
-    if (state === references) {
-      box.textContent = 'Knowledge lookup unavailable. Select Refresh to try again.';
-      state.html = null;
+    if (state === references && state.summary === summary) {
+      state.status.textContent = 'Knowledge lookup unavailable. Select Refresh to try again.';
       state.count = st.utterance_total;
     }
   } finally { if (state === references) state.busy = button.disabled = false; }
@@ -804,7 +865,7 @@ function renderDone(st) {
   const prog = String(p.progress || '').toLowerCase();
   let idx = 1;
   if (/sav/.test(prog)) idx = 0;
-  else if (/transcrib|refin/.test(prog)) idx = 2;
+  else if (/speech engine|transcri|refin|hotword/.test(prog)) idx = 2;
   else if (/note|summar|minutes/.test(prog)) idx = 3;
   if (p.done) idx = steps.length;
   $('#doneSteps').innerHTML = steps.map((s, i) => `
@@ -813,7 +874,10 @@ function renderDone(st) {
   if (p.running) {
     $('#doneTitle').textContent = 'Processing in the background';
     $('#doneMsg').textContent = p.progress || 'Working…';
-    $('#doneProgress').style.width = Math.min(92, 18 + idx * 24) + '%';
+    const windows = prog.match(/(\d+)\/(\d+) voice windows/);
+    const withinStep = windows ? 20 * Number(windows[1]) / Number(windows[2])
+      : /grouping speakers|matching speakers/.test(prog) ? 22 : 0;
+    $('#doneProgress').style.width = Math.min(92, 18 + idx * 24 + withinStep) + '%';
     icon.className = 'done-icon spin';
     icon.innerHTML = ICON.refresh;
   } else {
@@ -1143,7 +1207,7 @@ function bindReplace(button, container, live) {
           S.utts = r.state.utterances;
           S.since = S.utts.length;
           S._uttRenderKey = S.liveSearch = $('#liveSearch').value = '';
-          references = null;
+          if (references) references.summary = null;
           renderLive();
         } else if (!live && S.notesDetail?.id === meeting.id) {
           S.notesDetail = r.session;

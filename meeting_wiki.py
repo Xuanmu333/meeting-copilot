@@ -620,7 +620,10 @@ class MeetingWiki:
             if current_id in ids or current_id in hit.get("depends", {}) or ids <= used:
                 continue
             used.update(ids)
-            results.append(dict(text=text, kind=hit["kind"], sources=sources))
+            # A synthesized finding may also depend on sources outside its visible citations.
+            stamps = {hit["session_id"]: hit["stamp"], **hit.get("depends", {})}
+            results.append(dict(text=text, kind=hit["kind"], sources=sources,
+                                depends={sid: slug(json.dumps(stamp)) for sid, stamp in stamps.items()}))
             if len(results) == 3:
                 break
         return results

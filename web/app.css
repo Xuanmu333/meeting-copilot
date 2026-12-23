@@ -985,7 +985,12 @@ input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; a
 .live-grid .review-questions li { font-size: 14px; line-height: 1.65; }
 .answer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
 .answer-head h3 { font-size: 14px; font-weight: 620; }
-#liveReferences { gap: 12px; }
+#liveReferences { position: relative; gap: 16px; }
+#liveReferences > .pane-status:empty { display: none; }
+#liveReferences.checking-sources .answer-turn { visibility: hidden; }
+#liveReferences.sources-unavailable .answer-turn { display: none; }
+.answer-turn { display: flex; flex-direction: column; gap: 12px; }
+.answer-turn + .answer-turn { border-top: 1px solid var(--line); padding-top: 16px; }
 .answer-question { display: flex; gap: 10px; font-size: 15px; line-height: 1.55; font-weight: 600; }
 .answer-question strong { color: var(--blue); }
 .answer-card { border: 1px solid var(--line); border-radius: var(--r); padding: 13px; }
