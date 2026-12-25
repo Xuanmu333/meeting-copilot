@@ -26,4 +26,4 @@ jobs:
       - run: .\.venv\Scripts\python.exe -m unittest discover -s tests -v
       - run: node --check web/app.js
       - run: node --check web/followups.js
-      - run: node --test tests/test_live_answers.js
+      - run: node --test tests/test_live_answers.js tests/test_wiki_sources.js

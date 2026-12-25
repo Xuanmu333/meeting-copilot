@@ -188,7 +188,9 @@ class WikiTests(unittest.TestCase):
             session._run_insights("")
             with patch.object(self.w, "search", wraps=self.w.search) as search:
                 result = lookup()
-                search.assert_called_once_with(question, limit=16)
+            search.assert_called_once()
+            self.assertEqual(search.call_args.args, (question,))
+            self.assertTrue(callable(search.call_args.kwargs["accept"]))
             self.assertEqual(result["count"], before["count"])
             self.assertEqual(result["question"], question)
             self.assertEqual(result["hits"][0]["text"], "低温复测统一使用固件 V3。")

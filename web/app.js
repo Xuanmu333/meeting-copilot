@@ -270,6 +270,7 @@ const S = {
   kbHits: [],
   kbHistory: [],
   wikiStatus: null,
+  wikiActivity: null,
   pollTimer: null,
   probeTimer: null,
   settingsProbeTimer: null,
@@ -380,6 +381,38 @@ function renderSystemCard() {
   $('#sysAiDot').className = 'sdot ' + (S.llm.enabled ? 'ok' : 'warn');
   $('#sysAi').textContent = S.llm.enabled ? 'AI model configured' : 'AI model not configured';
   $('#engineBadge').textContent = engineName;
+}
+
+function wikiBusy(activity) {
+  return ['queued', 'indexing', 'learning', 'writing', 'retry'].includes(activity?.state);
+}
+
+function syncWikiActivity(activity) {
+  const previous = S.wikiActivity;
+  if (['state', 'mode', 'session_id', 'title'].every(k => previous?.[k] === activity?.[k])) return;
+  S.wikiActivity = activity;
+  const box = $('#wikiActivity');
+  const { state, mode, title, session_id } = activity || {};
+  const learn = mode === 'learn';
+  const label = {
+    queued: learn ? 'Knowledge update queued' : 'Indexing queued',
+    indexing: 'Indexing locally…', learning: 'AI knowledge update…',
+    writing: 'Saving to Knowledge…', retry: 'Update failed · retrying',
+    unconfigured: 'AI setup needed for summaries',
+    done: learn ? 'Knowledge updated' : 'Local index updated',
+  }[state];
+  box.classList.toggle('hidden', !label);
+  if (!label) { box.textContent = ''; box.title = ''; return; }
+  const source = displayTitle(title || session_id);
+  const details = learn ? 'Questioning methods, problem-solving approaches and people’s reasoning' : 'Local indexing';
+  box.title = [source, details].filter(Boolean).join(' · ');
+  const tone = state === 'done' ? 'complete' : state === 'retry' ? 'retry' : '';
+  const counts = activity.counts;
+  const summary = counts ? `Questions ${counts.question} · Solutions ${counts.case} · People ${counts.person}`
+    : 'Questions · Solutions · People';
+  box.innerHTML = `<b class="${tone}">${label}</b><span>${esc(source)}</span>` +
+    (learn ? `<small>${esc(summary)}</small>` : '');
+  if (state === 'done' && wikiBusy(previous)) toast([label, source].filter(Boolean).join(' · '));
 }
 
 // =====================================================================
@@ -571,6 +604,7 @@ async function pollState() {
     const since = S.since, before = S.live;
     const res = await api('/api/state?since=' + since);
     if (since !== S.since || before !== S.live) return;
+    syncWikiActivity(res.wiki_activity);
     if (res.processing) syncProcessing(res.processing);
     if (!res.state) {
       if (S.live) { S.live = null; S.utts = []; S.since = 0; renderLive(); }
@@ -710,25 +744,36 @@ function renderTranscript(st) {
   if (follow) body.scrollTop = body.scrollHeight;
 }
 
-function referenceCard(hit) {
+function referenceCard(hit, conflict) {
   const links = hit.sources.map(r => {
     const position = r.paragraph ? 'Paragraph ' + r.paragraph : speakerLabel(r.speaker) + ' · ' + hms(r.start);
     return `<button type="button" class="answer-source" data-id="${esc(r.id)}" data-start="${Number(r.start)}">
       ${esc(displayTitle(r.title))} ↗<small>${esc(fmtDate(r.date))} · ${esc(position)}</small></button>`;
   });
-  return `<article class="answer-card"><div class="q-label">A · ${hit.kind === 'case' ? 'Previous finding' : 'Source excerpt'}</div>
+  return `<article class="answer-card"><div class="q-label">${conflict ? '' : 'A · '}${hit.kind === 'case' ? 'Cited excerpt' : 'Source excerpt'}</div>
     <p>${esc(hit.text)}</p>${links[0]}${links.length > 1 ? `<details><summary>More sources (${links.length - 1})</summary>${links.slice(1).join('')}</details>` : ''}
   </article>`;
 }
 
 let references;
-function showReferenceTurn(state, question, hits) {
+const referenceNotice = {
+  waiting: 'Waiting for a clear topic in the conversation.',
+  ambiguous: 'Which project is this about? Lock a project above to narrow the search.',
+  insufficient: 'No direct evidence for this question in the selected sources.',
+  unverified: 'Could not verify the answer. Select Refresh to try again.',
+  conflict: 'Sources conflict. Check the original records before drawing a conclusion.',
+};
+
+function showReferenceTurn(state, question, hits, project, status) {
   const box = $('#liveReferences');
-  const key = question.toLowerCase().replace(/\s+/g, ' ').replace(/[?？]+$/, '').trim();
+  const key = JSON.stringify([project.toLowerCase(), question.toLowerCase().replace(/\s+/g, ' ').replace(/[?？]+$/, '').trim()]);
   const previous = state.turns.get(key);
-  const answers = hits.length ? hits.map(referenceCard).join('')
-    : '<p class="pane-status">A · No close match in the selected sources.</p>';
-  const html = `<div class="answer-question"><strong>Q</strong><span>${esc(question)}</span></div>${answers}`;
+  const conflict = status === 'conflict';
+  const notice = referenceNotice[status] || (!hits.length && 'No close match in the selected sources.');
+  const html = `<div class="q-label answer-project">Project · ${esc(project || 'Unspecified')}</div>
+    <div class="answer-question"><strong>Q</strong><span>${esc(question)}</span></div>
+    ${notice ? `<p class="pane-status${conflict ? ' answer-conflict' : ''}">${esc(notice)}</p>` : ''}
+    ${hits.map(hit => referenceCard(hit, conflict)).join('')}`;
   if (previous?.html === html) {
     previous.hits = hits;
     return;
@@ -737,7 +782,7 @@ function showReferenceTurn(state, question, hits) {
   const node = previous?.node || document.createElement('section');
   node.className = 'answer-turn';
   node.innerHTML = html;
-  state.turns.set(key, { node, html, question, hits });
+  state.turns.set(key, { node, html, question, hits, project, status });
   if (!previous) {
     state.status.before(node);
     if (follow) box.scrollTop = node.offsetTop - 14;
@@ -751,29 +796,43 @@ function filterReferenceTurns(state, meetings) {
     const hits = turn.hits.filter(hit => hit.depends &&
       Object.entries(hit.depends).every(([sid, stamp]) => allowed.get(sid) === stamp));
     if (hits.length === turn.hits.length) continue;
-    if (hits.length) showReferenceTurn(state, turn.question, hits);
+    if (hits.length) showReferenceTurn(state, turn.question, hits, turn.project, turn.status);
     else { turn.node.remove(); state.turns.delete(id); }
   }
 }
 
-async function renderReferences(st, manual = false) {
+function referenceSummary(st) {
+  return JSON.stringify([st.insights?.knowledge_question, st.insights?.question_count]);
+}
+
+async function renderReferences(st, manual = false, lock) {
   if (!st?.recording) return;
   const box = $('#liveReferences'), button = $('#refreshReferences');
   const review = st.review || {};
+  const field = $('#referenceProject');
+  const off = review.knowledge_mode === 'off';
+  $('#referenceProjectForm').classList.toggle('hidden', off || review.knowledge_mode === 'unavailable');
   const key = JSON.stringify([st.id, review.knowledge_mode, review.knowledge_scope]);
   const revision = review.knowledge_revision;
+  const selected = lock ?? (references?.session === st.id ? references.project : '');
   if (review.knowledge_mode === 'unavailable') {
-    references = null;
+    references = { session: st.id, project: selected };
     button.classList.add('hidden');
     box.textContent = 'Knowledge settings unavailable. Check the knowledge base folder.';
     return;
   }
-  const off = review.knowledge_mode === 'off';
   const retry = references?.retryAt && (manual || Date.now() >= references.retryAt);
-  if (references?.key !== key || references.revision !== revision || retry) {
+  if (references?.key !== key || references.revision !== revision || retry || lock !== undefined) {
     const prior = references?.key === key ? references : null;
     const status = prior?.status || document.createElement('p');
-    const state = references = { key, revision, status, turns: prior?.turns || new Map(), count: 0, next: 0 };
+    const state = references = { key, revision, status, project: selected, session: st.id,
+      turns: prior?.turns || new Map(), count: 0, next: 0 };
+    if (!prior || lock !== undefined) {
+      field.value = selected;
+      field.readOnly = !!selected;
+      field.placeholder = 'Auto';
+      $('#referenceMode').textContent = selected ? 'Auto' : 'Lock';
+    }
     button.classList.toggle('hidden', off);
     if (off) {
       box.innerHTML = '<p class="pane-status">Find related answers in past meetings and imported documents. Local indexing works without an AI model.</p><button type="button" class="btn secondary sm" id="enableIndex">Enable local index</button>';
@@ -783,12 +842,12 @@ async function renderReferences(st, manual = false) {
       status.className = 'pane-status';
       box.replaceChildren(status);
     }
-    if (state.turns.size) {
-      state.busy = button.disabled = true;
+    if (state.turns.size && (prior.revision !== revision || prior.retryAt || prior.checking)) {
+      state.checking = state.busy = button.disabled = true;
       box.classList.add('checking-sources');
       const sources = await api('/api/wiki/sources').catch(() => null);
       if (state !== references) return;
-      state.busy = button.disabled = false;
+      state.checking = state.busy = button.disabled = false;
       if (!Array.isArray(sources?.meetings)) {
         state.retryAt = Date.now() + 15000;
         box.classList.add('sources-unavailable');
@@ -805,22 +864,36 @@ async function renderReferences(st, manual = false) {
   const state = references;
   if (off || state.busy || state.retryAt) return;
   button.disabled = !st.utterance_total;
-  if (!st.utterance_total || (!manual && (!review.auto || st.paused))) return;
+  if (!st.utterance_total || (!manual && (!review.auto || st.paused || (review.configured && st.insights_running)))) return;
   // The AI summary can arrive after the local lookup, without another utterance.
-  const summary = JSON.stringify([st.insights?.knowledge_question, st.insights?.question_count]);
+  const summary = referenceSummary(st);
   if (!manual && summary === state.summary && (st.utterance_total === state.count || Date.now() < state.next)) return;
   state.summary = summary;
   state.busy = button.disabled = true;
-  state.next = Date.now() + 6000;
+  state.next = Date.now() + 15000;
   if (!state.turns.size) state.status.textContent = 'Checking knowledge…';
   try {
-    const result = await api('/api/session/references', { session_id: st.id });
+    const result = await api('/api/session/references', { session_id: st.id, project: state.project });
     if (state !== references || state.summary !== summary || S.live?.id !== st.id || !S.live.recording || result.scope !== review.knowledge_scope) return;
-    // A newer utterance will trigger the next lookup. Keep this result visible meanwhile.
+    if (referenceSummary(S.live) !== summary) {
+      state.status.textContent = review.auto ? 'Checking the latest question…' : 'Discussion changed. Select Refresh to check the latest question.';
+      return;
+    }
     state.count = result.count;
     const question = result.question?.trim();
-    state.status.textContent = question ? '' : 'Waiting for a clear topic in the conversation.';
-    if (question) showReferenceTurn(state, question, result.hits);
+    const project = result.project?.trim() || '';
+    if (state.project && state.project !== project) {
+      state.status.textContent = referenceNotice.unverified;
+      return;
+    }
+    if (!state.project) field.placeholder = project ? 'Auto · ' + project : 'Auto';
+    if (!question || result.status === 'waiting') {
+      state.status.textContent = referenceNotice[result.status] || referenceNotice.waiting;
+      return;
+    }
+    state.status.textContent = '';
+    const hits = !result.status || ['matched', 'conflict'].includes(result.status) ? result.hits : [];
+    showReferenceTurn(state, question, hits, project, result.status);
   } catch (e) {
     if (state === references && state.summary === summary) {
       state.status.textContent = 'Knowledge lookup unavailable. Select Refresh to try again.';
@@ -1746,6 +1819,9 @@ async function loadWiki() {
       $('#wikiLearnTime').textContent = progress.last_success
         ? 'Last summarized ' + new Date(progress.last_success * 1000).toLocaleString('en-US')
         : enabled ? 'No summaries generated for the selected sources yet.' : '';
+      if (enabled && progress.without_cards) {
+        $('#wikiLearnTime').textContent += ' · Sources with no extracted knowledge: ' + progress.without_cards;
+      }
       if (enabled && w.meetings && progress.completed && !progress.counts.person) {
         $('#wikiLearnTime').textContent += ' · To attribute approaches, identify speakers in Meetings → Speakers. Only supported observations are saved.';
       }
@@ -2415,7 +2491,51 @@ function showHelp() {
 // =====================================================================
 // Init
 // =====================================================================
+function warnBeforeUnload(event) {
+  if (!S.live?.recording && !S.processing.size && !wikiBusy(S.wikiActivity)) return;
+  event.preventDefault();
+  event.returnValue = true;
+}
+
+function confirmQuit(recording, processing, activity) {
+  const warnings = [];
+  if (recording) warnings.push('Recording will stop and the audio will be saved. The transcript and notes may be incomplete.');
+  if (processing) warnings.push('Meeting processing is unfinished. You can retry from Meetings.');
+  if (wikiBusy(activity)) {
+    const source = displayTitle(activity.title || activity.session_id);
+    warnings.push(`The knowledge update${source ? ' for “' + source + '”' : ''} is unfinished.`);
+  }
+  return confirmDialog({
+    title: 'Quit Meeting Copilot?',
+    body: warnings.length ? warnings.join(' ') + ' Keep the app open to finish.' : 'The local service will stop.',
+    okText: warnings.length ? 'Quit anyway' : 'Quit', danger: true,
+  });
+}
+
+async function quitApp() {
+  const live = S.live;
+  const pending = !!(live?.recording || S.processing.size || wikiBusy(S.wikiActivity));
+  if (!await confirmQuit(live?.recording, S.processing.size, S.wikiActivity)) return;
+  try {
+    if (live?.recording) await api('/api/session/stop', { session_id: live.id });
+    let result = await api('/api/quit', { confirm: pending });
+    if (result.confirmation_required) {
+      syncWikiActivity(result.wiki_activity);
+      if (!await confirmQuit(false, result.processing?.length, result.wiki_activity)) return;
+      result = await api('/api/quit', { confirm: true });
+    }
+    if (!result.ok || result.confirmation_required) return toast('Quit was not confirmed. Please try again.', true);
+    window.removeEventListener('beforeunload', warnBeforeUnload);
+    stopPolling();
+    clearInterval(S.probeTimer);
+    clearInterval(S.settingsProbeTimer);
+    clearTimeout(S.wikiTimer);
+    document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#85858e;font:14px var(--font)">Meeting Copilot has quit. You can close this window.</div>';
+  } catch (e) { toast(e.message, true); }
+}
+
 async function init() {
+  window.addEventListener('beforeunload', warnBeforeUnload);
   window.addEventListener('hashchange', () => {
     const h = location.hash.slice(1);
     if (h.startsWith('notes:')) { const id = decodeURIComponent(h.slice(6)); if (id !== S.notesId || S.view !== 'notes') openMeeting(id); return; }
@@ -2434,21 +2554,7 @@ async function init() {
   $('#btnPalette').onclick = openPalette;
   $('#btnNewFromNav').onclick = goNewMeeting;
   $('#recIndicator').onclick = () => showView('live');
-  $('#btnQuit').onclick = async () => {
-    const recording = S.live && S.live.recording;
-    const id = S.live?.id;
-    const ok = await confirmDialog({
-      title: 'Quit Meeting Copilot?',
-      body: (recording ? 'The current recording will stop and be saved.' : 'The local server will shut down.') +
-        (recording || S.processing.size ? ' Quitting interrupts background processing. You can retry from Meetings.' : ''),
-      okText: 'Quit', danger: true,
-    });
-    if (!ok) return;
-    try { if (recording) await api('/api/session/stop', { session_id: id }); }
-    catch (e) { toast(e.message, true); return; }
-    api('/api/quit', {}).catch(() => {});
-    document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#85858e;font:14px var(--font)">Meeting Copilot has quit. You can close this window.</div>';
-  };
+  $('#btnQuit').onclick = quitApp;
 
   $('#btnStart').onclick = startMeeting;
   $('#startTitle').onkeydown = (e) => { if (e.key === 'Enter') startMeeting(); };
@@ -2467,6 +2573,11 @@ async function init() {
   $('#btnReviewRefresh').onclick = () => requestReview();
   $('#reviewScopeForm').onsubmit = (e) => { e.preventDefault(); if (S.live) requestReview($('#reviewScope').value.trim()); };
   $('#refreshReferences').onclick = () => renderReferences(S.live, true);
+  $('#referenceProjectForm').onsubmit = e => {
+    e.preventDefault();
+    const field = $('#referenceProject');
+    if (field.readOnly || field.value.trim()) renderReferences(S.live, true, field.readOnly ? '' : field.value.trim());
+  };
   $('#liveReferences').onclick = async e => {
     if (e.target.id === 'enableIndex') {
       e.target.disabled = true;
@@ -2556,17 +2667,24 @@ async function init() {
     if (!e.currentTarget.open || $('#wikiSourceList').dataset.loaded) return;
     try {
       const r = await api('/api/wiki/sources');
-      $('#wikiSourceList').innerHTML = r.meetings.map((m) => `<label class="check"><input type="checkbox"
-        data-sid="${esc(m.id)}" ${m.included ? 'checked' : ''}> ${esc(m.title)}</label>`).join('')
+      $('#wikiSourceList').innerHTML = r.meetings.map((m) => `<div class="wiki-source-row">
+        <label class="check"><input type="checkbox" data-sid="${esc(m.id)}" ${m.included ? 'checked' : ''}> ${esc(m.title)}</label>
+        <input type="text" class="input sm" maxlength="64" data-sid="${esc(m.id)}" aria-label="Project for ${esc(m.title)}"
+          value="${esc(m.project)}" placeholder="${m.detected_project ? 'Auto · ' + esc(m.detected_project) : 'Auto'}">
+      </div>`).join('')
         || '<span class="muted sm">No transcripts or imported documents yet.</span>';
       $('#wikiSourceList').dataset.loaded = '1';
     } catch (err) { toast(err.message, true); }
   };
   $('#wikiSave').onclick = async () => {
     try {
-      const excluded = $('#wikiSourceList').dataset.loaded
-        ? $$('#wikiSourceList input:not(:checked)').map((el) => el.dataset.sid) : undefined;
-      await api('/api/wiki/mode', { mode: $('#wikiMode').value, excluded });
+      const settings = { mode: $('#wikiMode').value };
+      if ($('#wikiSourceList').dataset.loaded) {
+        settings.excluded = $$('#wikiSourceList input[type=checkbox]:not(:checked)').map(el => el.dataset.sid);
+        settings.projects = Object.fromEntries($$('#wikiSourceList input[type=text]')
+          .filter(el => el.value.trim()).map(el => [el.dataset.sid, el.value.trim()]));
+      }
+      await api('/api/wiki/mode', settings);
       clearTimeout(S.wikiTimer);
       await loadWiki();
       $('#kbHits').textContent = '';

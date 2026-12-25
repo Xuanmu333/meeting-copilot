@@ -238,6 +238,19 @@ def wait_ready(url: str, timeout: float = 20.0) -> bool:
     return False
 
 
+def wait_for_quit(httpd):
+    confirm_until = 0
+    while True:
+        try:
+            if httpd.quit_requested.wait(1):
+                return
+        except KeyboardInterrupt:
+            result = httpd.request_quit(time.monotonic() < confirm_until, console=True)
+            if result["confirmation_required"]:
+                LOG.warning("录音或后台处理尚未完成。5 秒内再按一次 Ctrl+C 将保存录音并中断后台任务。")
+                confirm_until = time.monotonic() + 5
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="会议实时转写（图形界面）")
     ap.add_argument("--port", type=int, default=8765)
@@ -260,25 +273,20 @@ def main() -> int:
     threading.Thread(target=httpd.serve_forever, name="http", daemon=True).start()
     LOG.info("服务已启动：%s", url)
 
-    if not wait_ready(url):
-        LOG.error("服务没有正常响应，请检查 config.json 和依赖")
-        return 1
-
-    if args.no_window:
-        LOG.info("无窗口模式，Ctrl+C 退出")
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            return 0
-
-    open_window(url, args.width, args.height)
-    LOG.info("界面已打开，关闭本窗口或点右上角退出即可结束")
     try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
+        if not wait_ready(url):
+            LOG.error("服务没有正常响应，请检查 config.json 和依赖")
+            return 1
+        if args.no_window:
+            LOG.info("无窗口模式，Ctrl+C 退出")
+        else:
+            open_window(url, args.width, args.height)
+            LOG.info("关闭浏览器后后台服务继续运行。点 Quit 或按 Ctrl+C 退出。")
+        wait_for_quit(httpd)
         return 0
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 if __name__ == "__main__":

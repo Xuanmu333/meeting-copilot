@@ -71,6 +71,7 @@
         <div class="sys-card" id="sysCard">
           <div class="sys-row"><span class="sdot" id="sysEngineDot"></span><span id="sysEngine">Checking speech engine…</span></div>
           <div class="sys-row"><span class="sdot" id="sysAiDot"></span><span id="sysAi">Checking AI model…</span></div>
+          <div class="wiki-activity hidden" id="wikiActivity" role="status" aria-atomic="true"></div>
           <button class="sys-quit" id="btnQuit" type="button" title="Quit Meeting Copilot">
             <svg viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/></svg>
             Quit
@@ -293,11 +294,16 @@
 
               <aside class="card side-panel answer-panel" aria-labelledby="answerTitle">
                 <div class="answer-head">
-                  <h3 id="answerTitle">Answers from Knowledge</h3>
+                  <h3 id="answerTitle" title="Auto-summarize uses your selected AI model to check the evidence.">Answers from Knowledge</h3>
                   <button class="btn ghost xs" id="refreshReferences" type="button">
                     <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>Refresh
                   </button>
                 </div>
+                <form id="referenceProjectForm" class="inline-form hidden">
+                  <label for="referenceProject" class="q-label">Project</label>
+                  <input id="referenceProject" class="input sm" maxlength="64" placeholder="Auto" autocomplete="off" required />
+                  <button type="submit" class="btn secondary sm" id="referenceMode">Lock</button>
+                </form>
                 <div class="side-body" id="liveReferences" aria-live="polite"></div>
               </aside>
             </div>
@@ -442,7 +448,8 @@
                     </div>
                     <select id="wikiMode" class="hidden"><option value="off">off</option><option value="local">local</option><option value="learn">learn</option></select>
                     <details id="wikiSources" class="disclosure">
-                      <summary>Choose included meetings and documents</summary>
+                      <summary>Included sources and projects</summary>
+                      <p class="hint">Check the sources to include. Enter a project name or code, or leave it blank for automatic detection.</p>
                       <div id="wikiSourceList" class="wiki-sources"></div>
                     </details>
                   </div>

@@ -31,7 +31,8 @@ from common import (BASE_DIR, LLMClient, llm_ready, model_error_message, check_m
 from common import realtime_backend
 from meeting_notes import save_notes
 from llm_providers import apply_environment, public_catalog, select_connection
-from meeting_wiki import MeetingWiki, atomic, live_question, slug
+from meeting_wiki import MeetingWiki, atomic, slug
+from live_evidence import resolve_project
 from session_manager import LiveSession, create_session_directory, initials_of, level_pct
 from cloud_transcribe import api_key as transcription_key
 
@@ -496,7 +497,7 @@ def list_trash() -> list[dict]:
 
 
 def import_audio_session(title: str, filename: str, raw: bytes | BinaryIO, auto_process: bool = True,
-                         *, size: int | None = None) -> dict:
+                         *, size: int | None = None, transcript_ready=None) -> dict:
     if isinstance(raw, bytes):
         size = len(raw)
         if size > MAX_UPLOAD_BYTES:
@@ -523,7 +524,7 @@ def import_audio_session(title: str, filename: str, raw: bytes | BinaryIO, auto_
 
     if auto_process:
         do_sum = bool(APP.cfg.get("ui", {}).get("auto_summary", True)) and LLMClient(APP.cfg).enabled
-        reprocess(sid, do_summary=do_sum, do_correct=True)
+        reprocess(sid, do_summary=do_sum, do_correct=True, transcript_ready=transcript_ready)
     return session_detail(sid)
 
 
@@ -618,7 +619,7 @@ def start_job(sid: str, fn):
     threading.Thread(target=run, daemon=True).start()
 
 
-def reprocess(sid: str, do_summary: bool = True, do_correct: bool = True):
+def reprocess(sid: str, do_summary: bool = True, do_correct: bool = True, *, transcript_ready=None):
     d = _session_dir(sid)
 
     def work(say):
@@ -634,9 +635,11 @@ def reprocess(sid: str, do_summary: bool = True, do_correct: bool = True):
             u["speaker"] = names.get(u["speaker"], u["speaker"])
         meta = {"title": sj.get("title") or sid, "started_at": sj.get("started_at", ""),
                 "duration": res["meta"].get("duration", 0)}
-        with open(os.path.join(d, "transcript.json"), "w", encoding="utf-8") as f:
-            json.dump({"meta": meta, "hotwords": res.get("hotwords", []), "utterances": utts},
-                      f, ensure_ascii=False, indent=2)
+        atomic(Path(d) / "transcript.json", json.dumps(
+            {"meta": meta, "hotwords": res.get("hotwords", []), "utterances": utts},
+            ensure_ascii=False, indent=2))
+        if transcript_ready:
+            transcript_ready(d, meta["title"])
         _rewrite_transcript_md(d, utts, sj)
 
         if do_summary:
@@ -783,7 +786,7 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         det = import_audio_session(args.get("title", [""])[0], args.get("filename", [""])[0],
                                                    self.rfile, auto_process=args.get("process", ["1"])[0] != "0",
-                                                   size=size)
+                                                   size=size, transcript_ready=getattr(self.server, "transcript_ready", None))
                     except (ValueError, RuntimeError) as e:
                         self.close_connection = True
                         return self._err(e)
@@ -867,6 +870,8 @@ class Handler(BaseHTTPRequestHandler):
                 if path.startswith("/api/session/") and path != "/api/session/references":
                     # Serialize recorder controls, never the background processing itself.
                     with APP.lock:
+                        if self.server.quit_requested.is_set():
+                            return self._err("Meeting Copilot is shutting down.", 409)
                         session = APP.session
                         if body.get("session_id") and (not session or session.session_id != body["session_id"]):
                             return self._err("The meeting has changed. Please refresh.", 409)
@@ -987,12 +992,15 @@ class Handler(BaseHTTPRequestHandler):
                                "directory": str(wiki.store / "materials")})
         if path == "/api/wiki/sources":
             wiki = self.server.wiki()
-            excluded = set(wiki.policy["excluded"])
+            policy = wiki.policy
+            excluded = set(policy["excluded"])
             available = wiki.sources(all_meetings=True)
             materials = wiki.materials()
             return self._json({"ok": True, "meetings": [
                 {"id": sid, "title": (wiki.material(sid)["title"] if sid in materials else
                  (_read_json(wiki.root / sid / "session.json", {}) or {}).get("title") or sid),
+                 "project": policy.get("projects", {}).get(sid, ""),
+                 "detected_project": wiki.detected_projects.get(sid, ""),
                  "included": sid not in excluded, "stamp": slug(json.dumps(available[sid]))}
                 for sid in sorted(available, reverse=True)]})
         if path == "/api/wiki":
@@ -1062,7 +1070,7 @@ class Handler(BaseHTTPRequestHandler):
             session = APP.session
             processing = {sid: job["progress"] for sid, job in APP.jobs.copy().items() if job["running"]}
             return self._json({"ok": True, "state": session.snapshot(since) if session else None,
-                               "processing": processing})
+                               "processing": processing, "wiki_activity": self.server.wiki_activity()})
 
         if path == "/api/sessions":
             q = (qs.get("q") or [""])[0]
@@ -1204,11 +1212,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/wiki/materials":
             wiki = self.server.wiki()
             sid = wiki.import_material(body.get("title"), body.get("text"), body.get("kind", "资料"))
+            wiki.queue(sid, body["title"])
             self.server.wiki_wakeup.set()
             return self._json({"ok": True, "id": sid})
         if path == "/api/wiki/mode":
             wiki = self.server.wiki()
-            wiki.set_mode(body.get("mode"), body.get("excluded"))
+            wiki.set_mode(body.get("mode"), body.get("excluded"), body.get("projects"))
             self.server.wiki_wakeup.set()
             return self._json({"ok": True, **wiki.status(APP.cfg)})
         if path == "/api/session/references":
@@ -1219,17 +1228,36 @@ class Handler(BaseHTTPRequestHandler):
             policy = wiki.policy
             scope = wiki.scope_id(policy)
             with session._lock:
-                recent = [u["text"] for u in session.utterances[-12:]]
+                recent = [u["text"] for u in session.utterances[-120:]]
                 count = len(session.utterances)
                 insights = dict(session.insights)
                 cfg = session.cfg
-            summary = insights.get("knowledge_question", "") if insights.get("question_scope", scope) == scope else ""
-            newer = count - insights.get("question_count", 0)
-            question = live_question(recent, summary, newer) if policy["mode"] != "off" else ""
-            hits = wiki.live_references([question], session.session_id) if question else []
-            if APP.session is not session or session.ended_at or wiki.policy != policy or cfg is not session.cfg:
+                title = session.title
+            if insights.get("question_scope", scope) != scope:
+                insights = {}
+            client = None
+            if policy["mode"] == "learn" and llm_ready(cfg.get("llm") or {}):
+                client = LLMClient(cfg)
+                client.timeout = min(20, client.timeout)
+
+            def current():
+                return (APP.session is session and not session.ended_at and cfg is session.cfg
+                        and self.server.wiki() is wiki and wiki.policy == policy)
+
+            answer = wiki.live_answer(recent, session.session_id, title=title,
+                                      project=body.get("project", ""), detected=insights.get("knowledge_project", ""),
+                                      summary=insights.get("knowledge_question", ""),
+                                      newer=count - insights.get("question_count", 0), client=client, current=current)
+            # A slow verification must not publish after a change of scope or source.
+            with session._lock:
+                latest = [u["text"] for u in session.utterances[count:]]
+            if latest and resolve_project(latest, "", wiki.project_names) not in ("", answer["project"]):
+                answer.update(status="waiting", hits=[], question="")
+            if answer["hits"] and not wiki.current_evidence(answer["hits"]):
+                answer.update(status="unverified", hits=[])
+            if not current():
                 return self._err("Meeting or knowledge settings changed. Refresh to try again.")
-            return self._json({"question": question, "hits": hits, "count": count, "scope": scope})
+            return self._json({**answer, "count": count, "scope": scope})
 
         if path == "/api/wiki/search":
             hits = self.server.wiki().search(str(body.get("query") or ""), str(body.get("kind") or ""), limit=50)
@@ -1254,6 +1282,7 @@ class Handler(BaseHTTPRequestHandler):
                 live_insights_enabled=bool(body.get("live_insights", True)))
             s.review_topic = topic.strip()
             s.wiki = self.server.wiki()
+            s.transcript_ready = self.server.transcript_ready
             try:
                 s.start()
             except Exception as e:
@@ -1330,6 +1359,7 @@ class Handler(BaseHTTPRequestHandler):
                 det = import_audio_session(
                     body.get("title") or "", fn, raw,
                     auto_process=bool(body.get("process", True)),
+                    transcript_ready=getattr(self.server, "transcript_ready", None),
                 )
             except (ValueError, RuntimeError) as e:
                 return self._err(str(e))
@@ -1340,13 +1370,14 @@ class Handler(BaseHTTPRequestHandler):
             result = replace_in_session(m.group(1), body.get("old"), body.get("new"),
                                         body.get("remember") is True, body.get("live") is True)
             if "session" in result:
-                self.server.wiki_wakeup.set()
+                session = result["session"]
+                self.server.transcript_ready(session["dir"], session["title"])
             return self._json({"ok": True, **result})
 
         m = re.match(r"^/api/sessions/([^/]+)/process$", path)
         if m:
             reprocess(m.group(1), do_summary=bool(body.get("summary", True)),
-                      do_correct=bool(body.get("correct", True)))
+                      do_correct=bool(body.get("correct", True)), transcript_ready=self.server.transcript_ready)
             return self._json({"ok": True})
 
         m = re.match(r"^/api/sessions/([^/]+)/regenerate$", path)
@@ -1367,8 +1398,9 @@ class Handler(BaseHTTPRequestHandler):
             p = os.path.join(d, "session.json")
             sj = _read_json(p, {}) or {}
             sj["title"] = (body.get("title") or "").strip() or sj.get("title") or sid
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(sj, f, ensure_ascii=False, indent=2)
+            atomic(Path(p), json.dumps(sj, ensure_ascii=False, indent=2))
+            if (Path(d) / "transcript.json").is_file():
+                self.server.transcript_ready(d, sj["title"])
             return self._json({"ok": True, "title": sj["title"]})
 
         m = re.match(r"^/api/sessions/([^/]+)/speaker/rename$", path)
@@ -1386,8 +1418,7 @@ class Handler(BaseHTTPRequestHandler):
                 if v == label:
                     names[k] = name
             names[label] = name
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(sj, f, ensure_ascii=False, indent=2)
+            atomic(Path(p), json.dumps(sj, ensure_ascii=False, indent=2))
             # 同步改写 transcript.json 和 transcript.md 里的显示名
             tp = os.path.join(d, "transcript.json")
             tj = _read_json(tp)
@@ -1395,10 +1426,9 @@ class Handler(BaseHTTPRequestHandler):
                 for u in tj["utterances"]:
                     if u.get("speaker") == label:
                         u["speaker"] = name
-                with open(tp, "w", encoding="utf-8") as f:
-                    json.dump(tj, f, ensure_ascii=False, indent=2)
+                atomic(Path(tp), json.dumps(tj, ensure_ascii=False, indent=2))
                 _rewrite_transcript_md(d, tj["utterances"], sj)
-            self.server.wiki_wakeup.set()
+                self.server.transcript_ready(d, sj.get("title") or sid)
             return self._json({"ok": True, "session": session_detail(sid)})
 
         m = re.match(r"^/api/sessions/([^/]+)/speaker/merge$", path)
@@ -1415,18 +1445,16 @@ class Handler(BaseHTTPRequestHandler):
                 if v == src:
                     names[k] = dst
             names[src] = dst
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(sj, f, ensure_ascii=False, indent=2)
+            atomic(Path(p), json.dumps(sj, ensure_ascii=False, indent=2))
             tp = os.path.join(d, "transcript.json")
             tj = _read_json(tp)
             if tj and isinstance(tj.get("utterances"), list):
                 for u in tj["utterances"]:
                     if u.get("speaker") == src:
                         u["speaker"] = dst
-                with open(tp, "w", encoding="utf-8") as f:
-                    json.dump(tj, f, ensure_ascii=False, indent=2)
+                atomic(Path(tp), json.dumps(tj, ensure_ascii=False, indent=2))
                 _rewrite_transcript_md(d, tj["utterances"], sj)
-            self.server.wiki_wakeup.set()
+                self.server.transcript_ready(d, sj.get("title") or sid)
             return self._json({"ok": True, "session": session_detail(sid)})
 
         m = re.match(r"^/api/sessions/([^/]+)/attachments$", path)
@@ -1691,8 +1719,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": model_error_message(e)})
 
         if path == "/api/quit":
-            threading.Thread(target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True).start()
-            return self._json({"ok": True})
+            result = self.server.request_quit(body.get("confirm") is True)
+            if result.get("recording"):
+                return self._err("Finish the recording before quitting.", 409)
+            return self._json({"ok": True, **result})
 
         self._err("not found", 404)
 
@@ -1714,10 +1744,12 @@ def free_port(preferred: int = 8765) -> int:
 class MeetingServer(ThreadingHTTPServer):
     def __init__(self, *args):
         super().__init__(*args)
+        self.quit_requested = threading.Event()
         self.wiki_wakeup = threading.Event()
         self.wiki_stopped = threading.Event()
         self._wiki_lock = threading.Lock()
         self._wiki = None
+        self.wiki_wakeup.set()  # Resume any unfinished work on startup.
         threading.Thread(target=self._maintain_wiki, daemon=True).start()
 
     def wiki(self):
@@ -1727,14 +1759,48 @@ class MeetingServer(ThreadingHTTPServer):
                 self._wiki = MeetingWiki(root)
             return self._wiki
 
+    def transcript_ready(self, directory, title):
+        try:
+            wiki = self.wiki()
+            path = Path(directory).resolve()
+            if path.parent == wiki.root and wiki.queue(path.name, title):
+                self.wiki_wakeup.set()
+        except Exception:
+            # A Wiki error must not discard the transcript or prevent notes.
+            LOG.warning("会议 Wiki 暂时不可用，将在后台重试")
+
+    def wiki_activity(self):
+        try:
+            return self.wiki().activity()
+        except (OSError, ValueError, KeyError, TypeError):
+            return {"mode": "unavailable", "state": "retry", "session_id": "", "title": ""}
+
+    def request_quit(self, confirmed, *, console=False):
+        with APP.lock:
+            recording = APP.session is not None and APP.session.ended_at is None
+            if recording and not console:
+                return {"recording": True}
+            if not confirmed:
+                processing = [sid for sid, job in APP.jobs.items() if job["running"]]
+                activity = self.wiki_activity()
+                if recording or processing or activity["state"] in ("queued", "indexing", "learning", "writing", "retry"):
+                    return {"confirmation_required": True, "processing": processing, "wiki_activity": activity}
+            if recording:
+                APP.session.stop()
+            self.quit_requested.set()
+            return {"confirmation_required": False}
+
     def _maintain_wiki(self):
-        while not self.wiki_stopped.is_set():
+        while True:
+            self.wiki_wakeup.wait(30)
             self.wiki_wakeup.clear()
+            if self.wiki_stopped.is_set():
+                return
             try:
-                self.wiki().update(APP.cfg)
+                cfg = APP.cfg
+                self.wiki().update(cfg, current=lambda: cfg is APP.cfg and not self.wiki_stopped.is_set())
             except Exception:
                 LOG.warning("会议 Wiki 本轮更新未完成，将自动重试")
-            self.wiki_wakeup.wait(30)
 
     def server_close(self):
         self.wiki_stopped.set()

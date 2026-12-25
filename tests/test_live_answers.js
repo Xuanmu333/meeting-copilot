@@ -7,6 +7,7 @@ const app = readFileSync(require.resolve('../web/app.js'), 'utf8');
 
 function panel() {
   const turns = [], button = { classList: { add() {}, toggle() {} } };
+  const project = {};
   const box = {
     scrollTop: 0, clientHeight: 100, get scrollHeight() { return turns.length * 100; },
     classList: Object.assign(new Set(), { remove(...names) { names.forEach(n => this.delete(n)); } }),
@@ -15,26 +16,121 @@ function panel() {
     set textContent(text) { this.replaceChildren(); this.message = text; },
   };
   const document = {
-    querySelector: s => s === '#liveReferences' ? box : button,
+    querySelector: s => s === '#liveReferences' ? box : s === '#referenceProject' ? project : button,
     createElement: () => ({
       before(node) { node.offsetTop = box.scrollHeight + 14; turns.push(node); },
       remove() { turns.splice(turns.indexOf(this), 1); },
     }),
   };
-  const ctx = { window: { addEventListener() {} }, document };
+  let now = 0;
+  const ctx = { window: { addEventListener() {} }, document, Date: class extends Date { static now() { return now; } } };
   runInNewContext(app + '\nthis.session = S;', ctx);
   const review = { auto: true, knowledge_mode: 'learn', knowledge_scope: 'scope', knowledge_revision: 1 };
   const live = ctx.session.live = { id: 'A', recording: true, review, utterance_total: 1 };
-  const render = (reply, manual = true) => {
+  const render = (reply, manual = true, lock) => {
     ctx.api = typeof reply === 'function' ? reply : async () => ({ scope: 'scope', count: 1, ...reply });
-    return ctx.renderReferences(live, manual);
+    return ctx.renderReferences(live, manual, lock);
   };
-  return { box, turns, live, review, render, session: ctx.session };
+  return { box, turns, live, review, project, render, session: ctx.session, advance(ms) { now += ms; } };
 }
 
 function hit(id, depends = { [id]: 'v1' }) {
   return { text: `Answer <${id}>`, sources: [{ id, title: id, start: 42 }], depends };
 }
+
+test('identical questions retain independent answers and source checks for each project', async () => {
+  const { render, turns, review, project } = panel();
+  const question = 'What is the release date?';
+  await render({ question, project: 'Alpha', hits: [hit('Monday')] });
+  await render({ question, project: 'Beta', hits: [hit('Friday')] });
+  assert.equal(turns.length, 2);
+  assert.match(turns[0].innerHTML, /Alpha.*Monday/s);
+  assert.match(turns[1].innerHTML, /Beta.*Friday/s);
+  assert.match(project.placeholder, /Auto.*Beta/);
+  review.knowledge_revision++;
+  review.auto = false;
+  await render(async () => ({ meetings: [{ id: 'Monday', included: true, stamp: 'v1' }] }), false);
+  assert.equal(turns.length, 1);
+  assert.match(turns[0].innerHTML, /Alpha.*Monday/s);
+});
+
+test('project changes discard late lookups and the lock is local to the current meeting', async () => {
+  const { render, turns, live, project, review } = panel();
+  const requests = [];
+  const lookup = async (_, body) => {
+    requests.push(body.project);
+    return { question: 'Delivery?', project: body.project, hits: [hit('shipment')], scope: 'scope' };
+  };
+  let resolve;
+  const pending = render(() => new Promise(done => { resolve = done; }));
+  await render(lookup, true, 'Project B');
+  resolve({ question: 'Delivery?', project: 'Project A', hits: [hit('late')], scope: 'scope' });
+  await pending;
+  assert.equal(project.value, 'Project B');
+  assert.equal(project.readOnly, true);
+  assert.equal(turns.length, 1);
+  assert.doesNotMatch(turns[0].innerHTML, /late/);
+  review.knowledge_mode = 'unavailable';
+  await render(lookup, false);
+  review.knowledge_mode = 'learn';
+  await render(lookup, false);
+  assert.equal(project.value, 'Project B');
+  await render(lookup, true, '');
+  assert.equal(project.readOnly, false);
+  await render(lookup, true, 'Project C');
+  live.id = 'B';
+  await render(lookup);
+  assert.equal(project.value, '');
+  assert.deepEqual(requests, ['Project B', 'Project B', '', 'Project C', '']);
+});
+
+test('unconfirmed evidence is withheld, conflicts show a warning with sources', async () => {
+  const { render, turns, box } = panel();
+  for (const status of ['unverified', 'ambiguous', 'insufficient']) {
+    await render({ status, question: 'Pass?', hits: [hit('wrong')] });
+    assert.doesNotMatch(turns[0].innerHTML, /wrong/);
+  }
+  await render({ status: 'ambiguous', question: '', hits: [] });
+  assert.match(box.status.textContent, /project/i);
+  await render({ status: 'conflict', question: 'Pass?', hits: [hit('yes'), hit('no')] });
+  assert.match(turns[0].innerHTML, /conflict.*yes.*no/is);
+  assert.doesNotMatch(turns[0].innerHTML, /A · /);
+});
+
+test('a mismatched project or superseded AI question never appears as the current answer', async () => {
+  const { render, turns, live, box } = panel();
+  await render({ project: 'Alpha', question: 'Pass?', hits: [hit('wrong')] }, true, 'Beta');
+  assert.equal(turns.length, 0);
+  assert.match(box.status.textContent, /verify/);
+  let resolve;
+  const pending = render(() => new Promise(done => { resolve = done; }), true, '');
+  live.insights = { knowledge_question: 'Gamma delivery?', question_count: 2 };
+  resolve({ project: 'Beta', scope: 'scope', question: 'Pass?', hits: [hit('stale')] });
+  await pending;
+  assert.equal(turns.length, 0);
+  await render({ project: 'Gamma', question: 'Delivery?', hits: [{ ...hit('quote'), kind: 'case' }] }, false);
+  assert.match(turns[0].innerHTML, /Gamma.*Cited excerpt.*quote/s);
+});
+
+test('automatic lookup waits for AI, throttles raw turns, and reacts to a fresh summary', async () => {
+  const { render, review, live, advance } = panel();
+  let requests = 0;
+  const lookup = async () => ({ count: ++requests, scope: 'scope', question: '', hits: [] });
+  review.configured = live.insights_running = true;
+  await render(lookup, false);
+  assert.equal(requests, 0);
+  live.insights_running = false;
+  await render(lookup, false);
+  live.utterance_total++;
+  advance(14000);
+  await render(lookup, false);
+  assert.equal(requests, 1);
+  advance(1000);
+  await render(lookup, false);
+  live.insights = { knowledge_question: 'A new topic?', question_count: 2 };
+  await render(lookup, false);
+  assert.equal(requests, 3);
+});
 
 test('new questions append without disturbing older turns, refresh updates only the matching question', async () => {
   const { render, turns, box, session } = panel();

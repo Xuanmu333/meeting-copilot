@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import shutil
 import threading
 import time
@@ -18,6 +19,7 @@ import time
 import numpy as np
 
 from common import llm_ready, get_logger, load_config, replace_terms, resolve_path, safe_join
+from meeting_wiki import atomic
 
 LOG = get_logger("session")
 
@@ -106,6 +108,7 @@ class LiveSession:
         self._insights_running = False
         self.review_topic = ""
         self.wiki = None
+        self.transcript_ready = None
         self.review_error = ""
         self._review_pending = False
 
@@ -258,6 +261,7 @@ class LiveSession:
     def _run_insights(self, scope):
         from common import LLMClient, model_error_message
         from insights import live_insights
+        from live_evidence import resolve_project
         cfg = self.cfg
         try:
             client = LLMClient(cfg)
@@ -273,7 +277,8 @@ class LiveSession:
                     policy = self.wiki.policy
                     if policy["mode"] == "learn":
                         query = scope + " " + " ".join(u["text"] for u in rows[-3:])
-                        context = self.wiki.context(query, for_review=True)
+                        project = resolve_project([u["text"] for u in rows], self.title, self.wiki.project_names)
+                        context = self.wiki.context(query, for_review=True, project=project)
                         if self.wiki.policy == policy:
                             knowledge = context
                 except Exception:
@@ -544,14 +549,14 @@ class LiveSession:
         payload = {"meta": meta, "utterances": utts}
         if hotwords:
             payload["hotwords"] = hotwords
-        with open(os.path.join(self.session_dir, "transcript.json"), "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
+        atomic(Path(self.session_dir) / "transcript.json", json.dumps(payload, ensure_ascii=False, indent=2))
+        if self.transcript_ready:
+            self.transcript_ready(self.session_dir, self.title)
         lines = ["# 会议文字稿", "", f"- 会议：{self.title}", f"- 时间：{meta['started_at']}", ""]
         for u in utts:
             from common import fmt_ts
             lines.append(f"[{fmt_ts(u['start'])}] **{u['speaker']}**：{u['text']}")
-        with open(os.path.join(self.session_dir, "transcript.md"), "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+        atomic(Path(self.session_dir) / "transcript.md", "\n".join(lines) + "\n")
 
     # ------------------------------------------------------------ 快照
 

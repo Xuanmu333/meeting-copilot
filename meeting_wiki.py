@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 from collections import defaultdict
 from contextlib import closing
 import http.client
@@ -20,6 +21,7 @@ import numpy as np
 
 from common import LLMClient, fmt_ts, terms
 from insights import extract_json
+import live_evidence as evidence_check
 
 KINDS = {"question": "提问方法", "case": "问题与解决", "person": "人物思路"}
 MODES = {"off", "local", "learn"}
@@ -81,7 +83,8 @@ def live_question(recent, summary="", newer=0):
     last = turns[-1]
     if last.endswith(("?", "？")):
         # A follow-up can include only an addressee and a reference to an earlier issue.
-        if re.search(r"上次|那个问题|这件事|\b(?:it|that|this)\b", last, re.I) and len(_live_terms(last)) < 3:
+        if (not evidence_check.subject(last, "") or
+                re.search(r"上次|那个问题|这件事|\b(?:it|that|this)\b", last, re.I) and len(_live_terms(last)) < 3):
             anchor = next((line for line in reversed(turns[:-1]) if _live_terms(line)), anchor)
         if anchor == last:
             return last
@@ -299,6 +302,12 @@ class MeetingWiki:
         self.note = ""
         self.busy = False
         self.lock = threading.Lock()
+        self._status_lock = threading.Lock()
+        self._pending = {}
+        self._activity = {}
+        self.project_names = set()
+        self.detected_projects = {}
+        self.indexed_projects = {}
 
     @property
     def policy(self):
@@ -309,14 +318,58 @@ class MeetingWiki:
     def mode(self):
         return self.policy["mode"]
 
-    def set_mode(self, mode, excluded=None):
+    def set_mode(self, mode, excluded=None, projects=None):
         if mode not in MODES:
             raise ValueError("Invalid knowledge base mode.")
-        if excluded is None:
-            excluded = self.policy["excluded"]
-        if not isinstance(excluded, list) or not all(isinstance(s, str) for s in excluded):
-            raise ValueError("Invalid meeting scope.")
-        atomic(self.store / "settings.json", json.dumps({"mode": mode, "excluded": sorted(set(excluded))}))
+        with self._status_lock:
+            if excluded is None:
+                excluded = self.policy["excluded"]
+            if not isinstance(excluded, list) or not all(isinstance(s, str) for s in excluded):
+                raise ValueError("Invalid meeting scope.")
+            if projects is None:
+                projects = self.policy.get("projects", {})
+            elif not isinstance(projects, dict) or not projects.keys() <= self.sources(all_meetings=True).keys():
+                raise ValueError("Select projects for existing sources only.")
+            projects = {sid: name for sid, value in projects.items() if (name := evidence_check.project_label(value))}
+            atomic(self.store / "settings.json", json.dumps(
+                {"mode": mode, "excluded": sorted(set(excluded)), "projects": projects}, ensure_ascii=False))
+            if mode == "off":
+                self._pending.clear()
+                self._activity = {}
+            for sid in excluded:
+                self._pending.pop(sid, None)
+
+    def queue(self, sid, title):
+        policy = self.policy
+        if (policy["mode"] == "off" or sid in policy["excluded"] or
+                not ((self.root / sid / "transcript.json").is_file() or
+                     (self.store / "materials" / (sid + ".json")).is_file())):
+            return False
+        with self._status_lock:
+            self._pending[sid] = title or sid
+        return True
+
+    def _report(self, state, sid="", title="", **details):
+        with self._status_lock:
+            self._activity = dict(state=state, session_id=sid, title=title, since=time.monotonic(), **details)
+
+    def activity(self):
+        policy = self.policy
+        mode = policy["mode"]
+        result = dict(mode=mode, state="off" if mode == "off" else "idle", session_id="", title="")
+        if mode == "off":
+            return result
+        with self._status_lock:
+            current = self._activity.copy()
+            if self._pending and current.get("state") not in ("indexing", "learning", "writing"):
+                sid, title = next(iter(self._pending.items()))
+                return dict(result, state="queued", session_id=sid, title=title)
+        if current.get("session_id") in policy["excluded"]:
+            return result
+        since = current.pop("since", 0)
+        if current.get("state") == "done" and time.monotonic() - since > 18:
+            return result
+        return dict(result, **current)
 
     def materials(self):
         return {p.stem: p for p in (self.store / "materials").glob("material-*.json")
@@ -380,6 +433,11 @@ class MeetingWiki:
                         keys.add(path.stem)
                 for sid in ids:
                     (self.store / "cache" / (slug(sid) + ".json")).unlink(missing_ok=True)
+                with self._status_lock:
+                    policy = self.policy
+                    if ids.intersection(policy.get("projects", {})):
+                        policy["projects"] = {sid: name for sid, name in policy["projects"].items() if sid not in ids}
+                        atomic(self.store / "settings.json", json.dumps(policy, ensure_ascii=False))
                 for key in keys:
                     (self.store / "pages" / (key + ".md")).unlink(missing_ok=True)
                     (self.store / "synthesis" / (key + ".json")).unlink(missing_ok=True)
@@ -394,7 +452,7 @@ class MeetingWiki:
         finally:
             self.lock.release()
 
-    def update(self, cfg):
+    def update(self, cfg, *, current=lambda: True):
         mode = self.mode
         if mode == "off" or not self.lock.acquire(blocking=False):
             return
@@ -403,22 +461,40 @@ class MeetingWiki:
             # Serialize background writers even if two desktop windows run separate servers.
             with closing(sqlite3.connect(self.store / "writer.sqlite", timeout=0.1)) as guard:
                 guard.execute("BEGIN IMMEDIATE")
-                self._update(cfg, mode)
+                self._update(cfg, mode, current)
         except sqlite3.OperationalError:
             self.note = "Waiting for another window to finish updating"
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             self.note = "Knowledge base update didn't finish; retrying automatically"
         finally:
+            with self._status_lock:
+                if self._activity.get("state") in ("indexing", "learning", "writing"):
+                    self._activity.update(state="retry", since=time.monotonic())
             self.busy = False
             self.lock.release()
 
-    def _update(self, cfg, mode):
+    def _update(self, cfg, mode, current):
+        policy = self.policy
+        if policy["mode"] != mode or not current():
+            return
+        projects = policy.get("projects", {})
+        with self._status_lock:
+            pending, self._pending = self._pending, {}
+            if pending:
+                sid, title = next(iter(pending.items()))
+                self._activity = dict(state="indexing", session_id=sid, title=title)
         stamps = self.sources()
         client = LLMClient(cfg)
         signature = [mode, client.model, client.base_url, client.enabled] if mode == "learn" else [mode]
-        version = dict(inputs=stamps, policy=signature)
+        version = dict(inputs=stamps, policy=signature, projects=projects)
         if version == self.version:
+            if pending:
+                state = "unconfigured" if mode == "learn" and not client.enabled else "done"
+                self._report(state, *next(iter(pending.items())))
             return
+        focus = next(((sid, name) for sid, name in pending.items() if sid in stamps), ("", ""))
+        counts = None
+        self._report("indexing", *focus)
         # Partial updates can replace cached cards and entries before index sync succeeds.
         self.version = {}
         self.brain.configure()
@@ -426,13 +502,15 @@ class MeetingWiki:
         docs = self.store / "pages"
         docs.mkdir(exist_ok=True)
         entries, pages = [], defaultdict(list)
-        errors = []
+        failure = None
         topics = {}
+        detected_projects, project_names = {}, set()
         material_ids = self.materials()
         for sid, stamp in sorted(stamps.items()):
-            if self.mode != mode or sid in self.policy["excluded"]:
+            if not current() or self.policy != policy or sid in policy["excluded"]:
                 return
             d = self.root / sid
+            title = sid
             try:
                 material = sid in material_ids
                 if material:
@@ -446,6 +524,10 @@ class MeetingWiki:
                     sj = json.loads((d / "session.json").read_text(encoding="utf-8"))
                     rows = json.loads((d / "transcript.json").read_text(encoding="utf-8"))["utterances"]
                 title = sj.get("title") or sid
+                labels = list(evidence_check.row_projects(title, rows, projects.get(sid, "")))
+                project_names.update(label for label in labels if label)
+                if labels and labels[0] and len(set(labels)) == 1:
+                    detected_projects[sid] = labels[0]
                 names = sj.get("speaker_names") or {}
                 rows = [dict(u, speaker=names.get(u.get("speaker"), u.get("speaker") or "?")) for u in rows]
                 src = {"session_id": sid, "title": title, "started_at": sj.get("started_at") or sid, "stamp": stamp}
@@ -456,6 +538,7 @@ class MeetingWiki:
                 rawkey = "meeting-" + slug(sid)
                 for i in range(1, len(rows)+1):
                     entry = dict(src, **evidence(i), kind="source", key=rawkey, topic=title)
+                    entry["project"] = labels[i-1]
                     entries.append(entry)
                     pages[rawkey].append(entry)
                 if mode != "learn" or not client.enabled:
@@ -466,28 +549,37 @@ class MeetingWiki:
                     paths = [material_ids[sid]] if material else [d / "transcript.json", d / "session.json"]
 
                     def current_source():
-                        policy = self.policy
-                        return (policy["mode"] == mode and sid not in policy["excluded"]
+                        return (current() and self.policy == policy
                                 and not paths[0].parent.is_symlink() and not any(p.is_symlink() for p in paths)
                                 and [fingerprint(p) for p in paths] == stamp)
 
+                    focus = sid, title
+                    self._report("learning", *focus)
                     cards = learn(client, rows, list(topics)[-40:], current_source)
                     if not current_source():
                         return
                     record = {"version": [stamp, signature], "cards": cards}
                     atomic(saved, json.dumps(record, ensure_ascii=False))
+                if sid == focus[0]:
+                    counts = {kind: sum(c["kind"] == kind for c in record["cards"]) for kind in KINDS}
                 for card in record["cards"]:
                     topics[card["topic"]] = True
                     topic = " · ".join(filter(None, [card["person"], card["topic"]]))
+                    linked = {labels[i-1] for i in card["refs"]}
+                    project = next(iter(linked)) if len(linked) == 1 else None
+                    if card["kind"] == "case" and project:
+                        topic = f"{project} · {topic}"
                     key = card["kind"] + "-" + slug(topic.casefold())
                     cited = [evidence(i) for i in card["refs"]]
                     entry = dict(src, **cited[0], key=key, kind=card["kind"], topic=topic,
                                  finding=card["text"], evidence=cited)
+                    if project != "":
+                        entry["project"] = project
                     entries.append(entry)
                     pages[key].append(entry)
             except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-                errors.append(sid)
-        if self.mode != mode or stamps != self.sources():
+                failure = failure or (sid, title)
+        if self.policy != policy or stamps != self.sources():
             return
         active = {slug(sid) for sid in stamps}
         for path in cache.glob("*.json"):
@@ -498,7 +590,7 @@ class MeetingWiki:
         topic_keys = {items[0]["topic"]: key for key, items in pages.items() if items[0]["kind"] != "source"}
         if mode == "learn" and client.enabled:
             for key, items in pages.items():
-                if self.mode != mode or stamps != self.sources():
+                if not current() or self.policy != policy or stamps != self.sources():
                     return
                 if items[0]["kind"] == "source" or len({e["session_id"] for e in items}) < 2:
                     continue
@@ -509,14 +601,15 @@ class MeetingWiki:
                     saved = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
                     if saved.get("digest") != digest:
                         claims = synthesize(client, items, list(topic_keys))
-                        if self.mode != mode or stamps != self.sources():
+                        if not current() or self.policy != policy or stamps != self.sources():
                             return
                         saved = {"digest": digest, "claims": claims}
                         atomic(path, json.dumps(saved, ensure_ascii=False))
                     items[:0] = saved["claims"]
                     entries.extend(saved["claims"])
                 except (OSError, ValueError, RuntimeError):
-                    errors.append(key)
+                    failure = failure or ("", items[0]["topic"])
+        self._report("writing", *focus)
         for path in summaries.glob("*.json"):
             if path.stem not in group_keys:
                 path.unlink(missing_ok=True)
@@ -543,9 +636,14 @@ class MeetingWiki:
         for path in docs.glob("*.md"):
             if path.stem not in pages:
                 path.unlink(missing_ok=True)
+        if self.policy != policy or stamps != self.sources():
+            return
+        self.project_names = project_names
+        self.detected_projects = detected_projects
+        self.indexed_projects = projects
         self.entries = entries
         self.revision += 1
-        self.note = ("Some meeting summaries didn't finish; retrying automatically" if errors else
+        self.note = ("Some meeting summaries didn't finish; retrying automatically" if failure else
                      "Set up an AI model first" if mode == "learn" and not client.enabled else "")
         marker = self.store / "indexed.json"
         previous = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else {}
@@ -558,10 +656,18 @@ class MeetingWiki:
             self.brain.ready = False
             self.note = "GBrain index will retry; using local knowledge pages for now"
             return
-        if not errors:
+        if not failure:
             self.version = version
+        if mode == "learn" and not client.enabled:
+            self._report("unconfigured")
+        elif failure:
+            self._report("retry", *failure)
+        elif focus[0]:
+            self._report("done", *focus, counts=counts)
+        else:
+            self._report("idle")
 
-    def search(self, query="", kind="", ids=None, limit=12):
+    def search(self, query="", kind="", ids=None, limit=12, *, accept=None):
         mode = self.mode
         if mode == "off":
             return []
@@ -578,6 +684,8 @@ class MeetingWiki:
                 continue
             if kind and e["kind"] != kind:
                 continue
+            if accept and not accept(e):
+                continue
             content = e["topic"] + " " + e.get("finding", "") + " " + e["text"]
             hits = len(wanted & terms(content))
             rank = min((pos for pos, chunk in ranked.get(e["key"], [])
@@ -592,46 +700,96 @@ class MeetingWiki:
         return head[:limit]
 
     def live_references(self, recent, current_id):
-        """Retrieve prior evidence, anchored to the latest substantive turn."""
-        if self.mode == "off":
-            return []
-        recent = [t.strip()[-220:] for t in recent[-3:] if t.strip()]
-        anchor = next(filter(bool, map(_live_terms, reversed(recent))), set())
-        if not anchor:
-            return []
-        hits = self.search(" ".join(recent)[-350:], limit=16)
-        results, used = [], set()
-        for hit in sorted(hits, key=lambda e: e["kind"] != "case"):
-            if hit["kind"] not in ("source", "case"):
-                continue
-            text = hit.get("finding") or hit["text"]
-            if not text.strip() or text.rstrip().endswith(("?", "？")):
-                continue
-            matches = anchor & _live_terms(text)
-            if len(matches) < 2 and not any(t.isascii() and len(t) >= 3 for t in matches):
-                continue
-            sources = []
-            for ref in hit.get("evidence", [hit]):
-                sid = ref.get("session_id", hit["session_id"])
-                sources.append(dict(id=sid, title=ref.get("title", hit["title"]),
-                                    date=ref.get("started_at", hit["started_at"]),
-                                    speaker=ref["speaker"], start=ref["start"], paragraph=ref.get("paragraph")))
-            ids = {s["id"] for s in sources}
-            if current_id in ids or current_id in hit.get("depends", {}) or ids <= used:
-                continue
-            used.update(ids)
-            # A synthesized finding may also depend on sources outside its visible citations.
-            stamps = {hit["session_id"]: hit["stamp"], **hit.get("depends", {})}
-            results.append(dict(text=text, kind=hit["kind"], sources=sources,
-                                depends={sid: slug(json.dumps(stamp)) for sid, stamp in stamps.items()}))
-            if len(results) == 3:
-                break
-        return results
+        return self.live_answer(recent, current_id)["hits"]
 
-    def context(self, query, ids=None, *, for_review=False):
-        hits = self.search(query, ids=ids, limit=8)
+    def live_answer(self, recent, current_id, *, title="", project="", detected="", summary="", newer=0,
+                    client=None, current=lambda: True):
+        policy = self.policy
+        project = evidence_check.project_label(project)
+        result = dict(project=project, question="", status="waiting", hits=[])
+        if policy["mode"] == "off" or not recent or policy.get("projects", {}) != self.indexed_projects:
+            return result
+        known = self.project_names
+        inferred = evidence_check.resolve_project(recent, title, known, detected)
+        target = project or inferred or ""
+        window = recent[-12:]
+        for i in range(len(window)-2, -1, -1):
+            if not evidence_check.in_scope(window[i], target, known):
+                window = window[i+1:]
+                break
+        if (not evidence_check.in_scope(summary, target, known)
+                or not evidence_check.conditions(summary) <= evidence_check.conditions(" ".join(window))):
+            summary = ""
+        question = live_question(window, summary, newer)
+        result.update(project=target, question=question)
+        if not question:
+            return result
+        if ((not project and (inferred is None or (known and not target)))
+                or not evidence_check.in_scope(question, target, known)
+                or not evidence_check.in_scope(window[-1], target, known)):
+            return dict(result, status="ambiguous")
+        wanted = evidence_check.subject(question, target)
+        required = evidence_check.required_conditions(question, window, wanted, target)
+
+        def relevant(text):
+            return (evidence_check.supports(wanted, required, target, text)
+                    and evidence_check.in_scope(text, target, known))
+
+        def acceptable(entry):
+            if (entry["kind"] not in ("source", "case") or entry["session_id"] == current_id
+                    or entry.get("synthesis") or entry.get("depends")):
+                return False
+            if not evidence_check.belongs(entry, target):
+                return False
+            return any(relevant(ref["text"]) for ref in entry.get("evidence", [entry]))
+
+        # Scope and check original evidence before the top-k cut. Never use an
+        # inferred Wiki finding as a verbatim answer to a live question.
+        hits = self.search(question, limit=16, accept=acceptable) if wanted else []
+        candidates, seen = [], set()
+        for hit in sorted(hits, key=lambda h: h["kind"] != "case"):
+            sid = hit["session_id"]
+            for ref in hit.get("evidence", [hit]):
+                text = ref["text"].strip()
+                if text in seen or not relevant(text) or ref.get("session_id", sid) != sid:
+                    continue
+                seen.add(text)
+                source = dict(id=sid, title=hit["title"], date=hit["started_at"], speaker=ref["speaker"],
+                              start=ref["start"], paragraph=ref.get("paragraph"))
+                candidates.append(dict(text=text, kind=hit["kind"], sources=[source],
+                                       depends={sid: slug(json.dumps(hit["stamp"]))}))
+        if not candidates:
+            return dict(result, status="insufficient")
+        if self.policy != policy or not self.current_evidence(candidates) or not current():
+            return dict(result, status="unverified")
+        conflicts = evidence_check.conflicting_quotes(candidates)
+        if conflicts:
+            return dict(result, status="conflict", hits=conflicts)
+        if policy["mode"] == "learn" and client and client.enabled:
+            status, checked = evidence_check.verify(client, question, target, window, candidates[:6])
+            return dict(result, status=status, hits=checked)
+        return dict(result, status="matched", hits=candidates[:3])
+
+    def current_evidence(self, hits):
+        stamps = self.sources()
+        return all(sid in stamps and slug(json.dumps(stamps[sid])) == stamp
+                   for hit in hits for sid, stamp in hit["depends"].items())
+
+    def context(self, query, ids=None, *, for_review=False, project=""):
+        accept = None
+        if for_review:
+            if (project is None or (self.project_names and not project)
+                    or self.policy.get("projects", {}) != self.indexed_projects):
+                return ""
+
+            def accept(entry):
+                return (not entry.get("synthesis") and evidence_check.belongs(entry, project)
+                        and all(evidence_check.in_scope(r["text"], project, self.project_names)
+                                for r in entry.get("evidence", [entry])))
+
+        hits = self.search(query, ids=ids, limit=8, accept=accept)
         if for_review and self.mode == "learn" and query.strip():
-            methods = self.search(query, kind="question", ids=ids, limit=3)
+            methods = self.search(query, kind="question", ids=ids, limit=3, accept=accept)
             hits = (methods + [hit for hit in hits if hit not in methods])[:8]
         blocks = []
         for e in hits:
@@ -660,7 +818,7 @@ class MeetingWiki:
         sources = self.sources()
         mode = policy["mode"]
         counts = dict.fromkeys(KINDS, 0)
-        done, last = 0, None
+        done, empty, last = 0, 0, None
         state = {"off": "Auto-organize off", "local": "Local index only", "learn": "Waiting to summarize"}[mode]
         model = ""
         if mode == "learn":
@@ -677,6 +835,8 @@ class MeetingWiki:
                 except (OSError, ValueError):
                     continue
                 done += 1
+                if not record["cards"]:
+                    empty += 1
                 last = max(last or 0, saved_at)
                 for card in record["cards"]:
                     counts[card["kind"]] += 1
@@ -692,4 +852,4 @@ class MeetingWiki:
         return {"mode": mode, "scope": self.chat_scope(cfg, policy, sources), "engine": ("GBrain hybrid search" if self.brain.hybrid else "GBrain keyword search") if self.brain.ready else "Local knowledge pages",
                 "meetings": sum(sid not in material_ids for sid in sources), "materials": sum(sid in material_ids for sid in sources), "busy": self.busy, "note": self.note,
                 "learning": {"state": state, "model": model, "completed": done, "total": len(sources),
-                             "counts": counts, "last_success": last}}
+                             "counts": counts, "without_cards": empty, "last_success": last}}
